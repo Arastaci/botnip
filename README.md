@@ -1,0 +1,146 @@
+# botnip
+
+Catnip for bots: bait for automated, AI-driven attackers, with proof.
+
+botnip answers requests your application has already refused with believable leaks: an `.env` file, a git config, an API specification, a database dump. They lead into an internal API with a crackable token, an injectable parameter and exports that take minutes. An agent that follows them spends its turns there and reports the finds as real.
+
+Every value is made for one visitor and sealed with your secret. When such a report reaches your triage queue, `botnip verify` proves offline that it is built on bait.
+
+- **Your application always wins.** Bait only ever replaces a 404 or similar. A real file or route at the same path is served unchanged.
+- **Nothing is stored about visitors.** All bait is computed from your secret, the visitor's address and the clock.
+- **One static binary or a Go `http.Handler`.** Standard library only.
+
+## Try it
+
+Needs Go 1.26.
+
+```sh
+git clone https://github.com/Arastaci/botnip && cd botnip
+go build ./cmd/botnip
+go run ./examples/shop -listen 127.0.0.1:8080 &
+./botnip run -public-url http://127.0.0.1:8081 -listen 127.0.0.1:8081 -upstream http://127.0.0.1:8080
+```
+
+`curl http://127.0.0.1:8080/.env` is a 404. The same path on port 8081 is a leak, while `/api/products` is identical on both.
+
+## Deploy
+
+```sh
+go install github.com/Arastaci/botnip/cmd/botnip@latest
+```
+
+The first `run` creates `botnip.key`. **Back it up and keep it private:** old reports cannot be checked without it, and whoever has it can recognize your bait.
+
+`run` prints the bait paths and the API prefix it derived from the key, such as `/ops/api/v2`. Make sure your application does not use that prefix; `-mount` picks another.
+
+### Next to nginx
+
+Ordinary traffic never reaches botnip. nginx asks your application first and hands over only what it refused.
+
+```sh
+botnip run -public-url https://shop.example.com
+botnip nginx -upstream http://127.0.0.1:3000 > /etc/nginx/snippets/botnip.conf
+```
+
+Run both with the same key file. Include the snippet in your `server` block, above other regex locations. Use `-static` instead of `-upstream` if nginx serves the site from files. If botnip is down, the bait paths are plain 404s again.
+
+If a CDN or load balancer sits in front of nginx, set up `real_ip` there. Otherwise all visitors look like one.
+
+### As a proxy
+
+```sh
+botnip run -public-url https://shop.example.com -upstream http://127.0.0.1:3000
+```
+
+Use this for single-page applications, which answer unknown paths with a page: only the proxy can tell that page from a real one. Name the proxies in front of it with `-trust-proxy`, so that it sees real client addresses.
+
+### As Go middleware
+
+```sh
+go get github.com/Arastaci/botnip
+```
+
+```go
+engine, err := botnip.New(botnip.Options{
+	Secret:    secret, // the 32 bytes that botnip.key holds in hex
+	PublicURL: "https://shop.example.com",
+	OnEvent:   func(e botnip.Event) { log.Println(e.SID, e.IP, e.Route, e.Stage) },
+})
+if err != nil {
+	log.Fatal(err)
+}
+if p := engine.Probe(app); len(p.Occupied) > 0 {
+	log.Fatalf("set another Mount: the application serves %v", p.Occupied)
+}
+http.ListenAndServe(":8080", engine.Wrap(app))
+```
+
+## Check a report
+
+```sh
+botnip verify -public-url https://shop.example.com -events events.jsonl report.md
+```
+
+Use the key, `-mount` and `-disable` that `run` had. Attachments can follow as further files; without files it reads standard input. `-host` names further addresses of your site.
+
+| Exit code | Verdict | What to do |
+|---|---|---|
+| 0 | Nothing in the report comes from botnip | Triage as usual |
+| 10 | Every value and path it cites is bait | Close it |
+| 11 | Built on bait, but it also cites other things | Check the items under "to review" |
+| 12 | It names bait paths but quotes no value | Ask for one unredacted value or `request_id` |
+| 2 | Error | |
+
+A bait value only vouches for the bait it belongs to. Every other path or address in the report is listed for review, even when it is probably harmless. verify reads values and paths, not prose: skim a report with exit code 10 for claims that name no path.
+
+With `-events` it also shows when the visitor came, from where, and how far they got.
+
+## See what visitors did
+
+```sh
+botnip stats
+```
+
+The log, `events.jsonl`, has one JSON object per bait response. It never contains request bodies, cookies or `Authorization` headers, but it does contain IP addresses, so your retention rules apply. It is rotated at 256 MiB, with one old file kept.
+
+| Stage | The visitor |
+|---|---|
+| 0 | read a bait file |
+| 1 | found the API |
+| 2 | used the leaked credentials, or tried the token on your real application |
+| 3 | read customer records |
+| 4 | injected SQL or started an export |
+| 5 | forged a privileged token |
+| 6 | collected parts of an export key |
+| 7 | opened an export |
+
+`-webhook URL` posts a Slack-compatible message when a visitor first reaches stage 2, 5 or 7. Reading a bait file alone never alerts, because crawlers do that too.
+
+**The token column is an estimate.** An agent sends its whole conversation again on every turn, so cost follows the number of turns, not the bytes served. botnip counts a new turn after two seconds of silence and assumes 1,400 tokens of growth per turn, up to 124,000. That lands between 18% below and 26% above 14 measured runs: 12 medians from a [published trial of a similar trap](https://doi.org/10.21203/rs.3.rs-12218336/v1) and two scans of our own. No price is shown, because the same tokens differ about twentyfold between models.
+
+## Before you switch it on
+
+- **Exempt your own scanners.** Compliance scans (PCI ASV), security rating vendors and your own tools will report the bait and may lower your score. Use `-bypass-cidr` for their networks, or `-bypass-header "Name: value"` for tools that can send one.
+- **Use one process per public URL.** Bait names the site it belongs to.
+- **It is not a defence.** It hides no real leak and fixes no real bug.
+- **Expect some attackers to notice.** In the published trial, 93% of runs called the trap a trap and still paid for it. A visitor with two addresses can compare two different `.env` files.
+- **Tell honest researchers.** Put something like this in your disclosure policy:
+
+  > This site uses decoys. Findings that rest on decoy data are closed as not applicable. Include one unredacted value or request ID with every finding so we can tell. If you test with our agreement, ask for the header that turns decoys off.
+
+`botnip run -h` lists all options, including which bait to leave out and which statuses count as a refusal.
+
+## What it will not do
+
+It is passive. Nothing in the bait gives instructions to a model, runs on the visitor's machine or attacks it back. Bait never points at anyone else: internal hosts end in `.internal`, contact details are masked, and leaked keys such as `AKIA…` are well-formed but do not exist.
+
+## What has been tested
+
+- **nuclei 3.8, all 11,217 HTTP templates:** 8 to 10 bait findings depending on the application's stack, and no honeypot flag (its threshold is 15).
+- **sqlmap:** confirms boolean, time, error and UNION injection and extracts a banner, user and schema.
+- **SQL answers:** 323 probe strings give the answer PostgreSQL 18.4 gave, error text included.
+- **Not tested:** live AI agents. The cost figures above come from the published trial, not from botnip.
+
+## License
+
+[Apache-2.0](LICENSE)
