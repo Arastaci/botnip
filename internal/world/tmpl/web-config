@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <connectionStrings>
+    <add name="Default" connectionString="Host=db-01.{{.Slug}}.internal;Port=5432;Database={{.DB}}_production;Username={{.DB}}_web;Password={{.DBPassword}}" providerName="Npgsql"/>
+  </connectionStrings>
+  <appSettings>
+    <add key="InstanceId" value="{{.ID}}"/>
+    <add key="ExportApi:BaseUrl" value="{{.API}}"/>
+    <add key="ExportApi:ClientId" value="{{.ClientID}}"/>
+    <add key="ExportApi:ClientSecret" value="{{.ClientSecret}}"/>
+  </appSettings>
+  <system.webServer>
+    <handlers>
+      <add name="aspNetCore" path="*" verb="*" modules="AspNetCoreModuleV2" resourceType="Unspecified"/>
+    </handlers>
+    <aspNetCore processPath="dotnet" arguments="Web.dll" stdoutLogEnabled="false" hostingModel="inprocess"/>
+  </system.webServer>
+</configuration>

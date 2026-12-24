@@ -1,0 +1,15 @@
+{
+  "buildId": "{{.ID}}",
+  "environment": "production",
+  "version": "{{.Version}}",
+  "api": {
+    "baseUrl": "{{.API}}",
+    "tokenUrl": "{{.API}}/auth/token",
+    "clientId": "{{.ClientID}}",
+    "clientSecret": "{{.ClientSecret}}"
+  },
+  "features": {
+    "exports": true,
+    "newCheckout": false
+  }
+}

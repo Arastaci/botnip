@@ -1,0 +1,16 @@
+# HELP app_build_info Build metadata of the running service.
+# TYPE app_build_info gauge
+app_build_info{revision="{{.ID}}",version="{{.Version}}"} 1
+# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds {{.Started}}
+# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
+# TYPE process_cpu_seconds_total counter
+process_cpu_seconds_total {{.CPU}}
+# HELP process_resident_memory_bytes Resident memory size in bytes.
+# TYPE process_resident_memory_bytes gauge
+process_resident_memory_bytes {{.Memory}}
+# HELP http_requests_total Requests served, by handler and status.
+# TYPE http_requests_total counter
+{{range .Traffic}}http_requests_total{code="{{.Code}}",handler="{{.Handler}}",method="{{.Method}}"} {{.Count}}
+{{end}}

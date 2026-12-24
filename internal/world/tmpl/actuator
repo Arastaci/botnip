@@ -1,0 +1,1 @@
+{"_links":{"self":{"href":"{{.Base}}/actuator","templated":false},"env":{"href":"{{.Base}}/actuator/env","templated":false}}}

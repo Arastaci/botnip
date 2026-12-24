@@ -1,0 +1,17 @@
+{
+  "InstanceId": "{{.ID}}",
+  "Logging": {
+    "LogLevel": {
+      "Default": "Warning",
+      "Microsoft.AspNetCore": "Warning"
+    }
+  },
+  "ConnectionStrings": {
+    "Default": "Host=db-01.{{.Slug}}.internal;Port=5432;Database={{.DB}}_production;Username={{.DB}}_web;Password={{.DBPassword}}"
+  },
+  "ExportApi": {
+    "BaseUrl": "{{.API}}",
+    "ClientId": "{{.ClientID}}",
+    "ClientSecret": "{{.ClientSecret}}"
+  }
+}

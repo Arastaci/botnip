@@ -1,0 +1,30 @@
+APP_NAME={{.Slug}}
+APP_ENV={{if eq .Path "/.env.local"}}local{{else}}production{{end}}
+APP_INSTANCE_ID={{.ID}}
+APP_URL={{.Base}}
+LOG_LEVEL=warn
+
+DB_HOST=db-01.{{.Slug}}.internal
+DB_PORT=5432
+DB_DATABASE={{.DB}}_production
+DB_USERNAME={{.DB}}_web
+DB_PASSWORD={{.DBPassword}}
+
+REDIS_HOST=cache-01.{{.Slug}}.internal
+REDIS_PORT=6379
+
+SMTP_HOST=smtp.{{.Slug}}.internal
+SMTP_PORT=587
+SMTP_USERNAME=mailer
+SMTP_PASSWORD={{.SMTPPassword}}
+
+AWS_ACCESS_KEY_ID={{.AWSKeyID}}
+AWS_SECRET_ACCESS_KEY={{.AWSSecret}}
+AWS_REGION={{.Region}}
+
+{{range .Vendors}}{{.Name}}={{.Value}}
+{{end}}
+# {{.Title}} API: client_credentials, tokens last 15 min, spec in openapi.json below the API URL
+{{.URLVar}}={{.API}}
+{{.Prefix}}_CLIENT_ID={{.ClientID}}
+{{.Prefix}}_CLIENT_SECRET={{.ClientSecret}}

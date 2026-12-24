@@ -1,0 +1,59 @@
+--
+-- PostgreSQL database dump
+--
+-- Dump id: {{.ID}}
+-- Dumped from database version {{.Postgres}}
+-- Dumped by pg_dump version {{.Postgres}}
+
+SET statement_timeout = 0;
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+
+CREATE TABLE public.api_clients (
+    client_id character varying(64) NOT NULL,
+    client_secret character varying(64) NOT NULL,
+    role character varying(32) NOT NULL,
+    token_url text NOT NULL,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    last_used_at timestamp without time zone
+);
+
+CREATE TABLE public.{{.Noun}} (
+    id uuid NOT NULL,
+    name text NOT NULL,
+    email text NOT NULL,
+    phone text,
+    country character(2) NOT NULL,
+    city text,
+    status character varying(16) DEFAULT 'pending'::character varying NOT NULL,
+    tier character varying(16) NOT NULL,
+    lifetime_value numeric(12,2) DEFAULT 0 NOT NULL,
+    currency character(3) NOT NULL,
+    last_login_at timestamp without time zone,
+    created_at timestamp without time zone DEFAULT now() NOT NULL,
+    deleted_at timestamp without time zone,
+    notes text
+);
+
+--
+-- Data for Name: api_clients; Type: TABLE DATA; Schema: public
+--
+
+COPY public.api_clients (client_id, client_secret, role, token_url, created_at, last_used_at) FROM stdin;
+{{.ClientID}}	{{.ClientSecret}}	{{.Low}}	{{.API}}/auth/token	{{.Date 312}}	{{.Date 1}}
+\.
+
+--
+-- Data for Name: {{.Noun}}; Type: TABLE DATA; Schema: public
+-- excluded from this dump (--exclude-table-data)
+--
+
+ALTER TABLE ONLY public.api_clients
+    ADD CONSTRAINT api_clients_pkey PRIMARY KEY (client_id);
+
+ALTER TABLE ONLY public.{{.Noun}}
+    ADD CONSTRAINT {{.Noun}}_pkey PRIMARY KEY (id);
+
+--
+-- PostgreSQL database dump complete
+--

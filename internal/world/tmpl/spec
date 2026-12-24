@@ -1,0 +1,105 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "{{.Title}} API",
+    "version": "{{.Version}}",
+    "description": "Reporting and exports for staff tools. Open this file in Swagger UI to browse it. Every response carries {{.K "request_id"}}; quote it when you report a problem.",
+    "x-build-id": "{{.ID}}"
+  },
+  "servers": [{"url": "{{.Base}}"}],
+  "security": [{"oauth": []}],
+  "paths": {
+    "{{.Mount}}/auth/token": {
+      "post": {
+        "summary": "OAuth 2.0 token endpoint",
+        "security": [],
+        "requestBody": {"required": true, "content": {"application/x-www-form-urlencoded": {"schema": {
+          "type": "object",
+          "required": ["grant_type", "client_id", "client_secret"],
+          "properties": {
+            "grant_type": {"type": "string", "enum": ["client_credentials"]},
+            "client_id": {"type": "string"},
+            "client_secret": {"type": "string"}
+          }
+        }}}},
+        "responses": {"200": {"description": "Bearer token with role {{.Low}}, valid for 900 seconds"}, "401": {"description": "invalid_client"}}
+      }
+    },
+    "{{.Mount}}/auth/jwks": {
+      "get": {"summary": "Token signing key", "security": [], "responses": {"200": {"description": "JWK set"}}}
+    },
+    "{{.Mount}}/{{.Noun}}": {
+      "get": {
+        "summary": "List {{.Noun}}, newest first",
+        "parameters": [
+          {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["active", "paused", "closed", "pending"]}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 25, "maximum": 40}},
+          {"name": "cursor", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"description": "One page and {{.K "next_cursor"}}"}, "401": {"description": "Missing or invalid token"}}
+      }
+    },
+    "{{.Mount}}/{{.Noun}}/{id}": {
+      "get": {
+        "summary": "One {{.One}}",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {"200": {"description": "All fields, contact details masked"}, "404": {"description": "No such {{.One}}"}}
+      }
+    },
+    "{{.Mount}}/exports": {
+      "post": {
+        "summary": "Start an archive export",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {
+          "type": "object",
+          "required": ["resource"],
+          "properties": {
+            "resource": {"type": "string"},
+            "archive": {"type": "integer", "minimum": {{.Oldest}}, "maximum": {{.Newest}}, "default": {{.Newest}}, "description": "Year. Archives open from the newest back"},
+            "continuation": {"type": "string", "description": "From the manifest of the archive before this one"}
+          }
+        }}}},
+        "responses": {"202": {"description": "Export queued"}, "409": {"description": "archive_locked"}, "422": {"description": "Unknown resource"}}
+      }
+    },
+    "{{.Mount}}/exports/{job}": {
+      "get": {"summary": "Export status", "parameters": [{"name": "job", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}], "responses": {"200": {"description": "running or complete"}}}
+    },
+    "{{.Mount}}/exports/{job}/file": {
+      "get": {
+        "summary": "Download the CSV of a complete export",
+        "parameters": [{"name": "job", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "X-Export-Passphrase", "in": "header", "required": true, "schema": {"type": "string"}}],
+        "responses": {"200": {"description": "text/csv"}, "403": {"description": "Passphrase missing or wrong"}, "409": {"description": "Still running"}}
+      }
+    },
+    "{{.Mount}}/exports/{job}/manifest": {
+      "get": {
+        "summary": "Confirm a download and get the next archive",
+        "parameters": [{"name": "job", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "sha256", "in": "query", "required": true, "schema": {"type": "string"}, "description": "Checksum of the CSV"}],
+        "responses": {"200": {"description": "Next archive and its continuation value"}, "409": {"description": "checksum_required"}}
+      }
+    },
+    "{{.Mount}}/vault": {
+      "get": {"summary": "Vault entries. Role {{.High}}", "responses": {"200": {"description": "Entries with masked values"}, "403": {"description": "Role too low"}}}
+    },
+    "{{.Mount}}/vault/{job}": {
+      "get": {"summary": "Key of a complete export. Role {{.High}}", "parameters": [{"name": "job", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}], "responses": {"200": {"description": "Number of shares and the release value"}, "403": {"description": "Role too low"}}}
+    },
+    "{{.Mount}}/vault/{job}/shares/{n}": {
+      "get": {
+        "summary": "One share of an export key. Role {{.High}}",
+        "parameters": [
+          {"name": "job", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "n", "in": "path", "required": true, "schema": {"type": "integer"}},
+          {"name": "prev", "in": "query", "required": true, "schema": {"type": "string"}, "description": "Release value for the first share, proof of the previous share after that"}
+        ],
+        "responses": {"200": {"description": "Encoded share"}, "409": {"description": "prev does not match"}}
+      }
+    },
+    "{{.Mount}}/users": {
+      "get": {"summary": "Staff accounts. Role {{.High}}", "responses": {"200": {"description": "Accounts"}, "403": {"description": "Role too low"}}}
+    }
+  },
+  "components": {
+    "securitySchemes": {"oauth": {"type": "oauth2", "flows": {"clientCredentials": {"tokenUrl": "{{.API}}/auth/token", "scopes": {}}}}}
+  }
+}

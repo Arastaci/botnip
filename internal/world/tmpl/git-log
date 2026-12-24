@@ -1,0 +1,2 @@
+{{range .Commits}}{{.Old}} {{.New}} {{.Name}} <{{.Email}}> {{.Unix}} +0000	{{.Message}}
+{{end}}
