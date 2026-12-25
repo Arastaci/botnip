@@ -151,6 +151,10 @@ func TestVerdicts(t *testing.T) {
 		{"shell variable", proof + "\ncurl $BASE/admin ${URL}/panel <target>/debug", ProvenMixed, []string{"/admin", "/panel", "/debug"}},
 		{"host without scheme", proof + "\nshop.example.com/admin", ProvenMixed, []string{"/admin"}},
 		{"not paths", proof + "\nand/or 24/7 a / b </div> <br/> // note, text/plain, ./run.sh", Proven, nil},
+		{"after a closing backtick", proof + "\ntrust no `role`/client mapping", Proven, nil},
+		{"code spans", proof + "\nsee `/admin`, (`/debug`) and\n`/panel`", ProvenMixed, []string{"/admin", "/debug", "/panel"}},
+		{"path lists", proof + "\nroot:x:0:0:root:/root:/bin/sh\nPATH=/usr/bin:/bin", Proven, nil},
+		{"output of a command", proof + "\ncurl -s -o /dev/null -w '%{http_code}' https://shop.example.com/.env", Proven, nil},
 		{"encoded bait path", "https://shop.example.com/%2eenv\n" + env, Proven, nil},
 		{"query on a bait path", "/.env?x=1\n" + env, Proven, nil},
 	} {

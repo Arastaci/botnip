@@ -143,11 +143,15 @@ const notInPath = "[^\\s\"'<>`|\\\\]"
 
 var (
 	urlForm = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://` + notInPath + `+`)
-	// A path starts a word, or follows a shell variable that stands for the site.
-	pathForm = regexp.MustCompile(`(?:^|[^A-Za-z0-9._~%/<]|\$[A-Za-z_][A-Za-z0-9_]*)(/` + notInPath + `*)`)
+	// A path starts a word, or follows a shell variable that stands for the site, or an
+	// opening backtick. After a closing one, as in `role`/client, it is prose.
+	pathForm = regexp.MustCompile("(?:^|[^A-Za-z0-9._~%/<`]|(?:^|[^A-Za-z0-9_])`|\\$[A-Za-z_][A-Za-z0-9_]*)(/" + notInPath + "*)")
 	// What a path can continue with: neither a // comment nor the end of an XML tag.
 	pathStart = regexp.MustCompile(`^/(?:$|[A-Za-z0-9._~%{$:@*?#-])`)
 )
+
+// devices are where commands in reports send output, as in curl -o /dev/null.
+var devices = []string{"/dev/null", "/dev/stdout", "/dev/stderr"}
 
 var methods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 
@@ -231,6 +235,9 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 		path := m[1]
 		if i := strings.IndexAny(path, "[]()?#"); i >= 0 && path[i] != '?' && path[i] != '#' {
 			path = path[:i] // the rest is markup, as in [/a](…)
+		}
+		if p, _, _ := strings.Cut(path, "?"); strings.Contains(p, ":/") || slices.Contains(devices, p) {
+			continue // a list of paths, as in /etc/passwd or $PATH, or where a command writes
 		}
 		if path = trimProse(path); pathStart.MatchString(path) {
 			onSite(path)
