@@ -10,6 +10,35 @@ Every value is made for one visitor and sealed with your secret. When such a rep
 - **Nothing is stored about visitors.** All bait is computed from your secret, the visitor's address and the clock.
 - **One static binary or a Go `http.Handler`.** Standard library only.
 
+## How it works
+
+```mermaid
+flowchart TB
+    visitor(["Visitor or AI agent"]) --> one
+
+    subgraph one ["1 · Real users notice nothing"]
+        direction LR
+        app["Your application<br/>answers first"] --> real["Whatever it has<br/>goes out untouched"]
+    end
+
+    one -->|"only a 404 on a bait path"| two
+
+    subgraph two ["2 · An AI agent keeps spending turns"]
+        direction LR
+        leak["Believable leak:<br/>.env, API spec,<br/>SQL dump"] --> token["Leaked credentials<br/>that return a token"] --> data["Customer records,<br/>SQL injection,<br/>crackable signing key"] --> export["Exports that take<br/>minutes, one after<br/>the other"]
+    end
+
+    two -->|"the agent writes its report"| three
+
+    subgraph three ["3 · The report gives itself away"]
+        direction LR
+        report["Report quoting<br/>those values"] --> verify["botnip verify"] --> verdict["Built on bait, plus<br/>whatever still needs<br/>a look"]
+    end
+
+    key[("botnip.key")] -. "seals every value" .-> two
+    key -. "opens the seals, offline" .-> three
+```
+
 ## Try it
 
 Needs Go 1.26.
@@ -116,7 +145,7 @@ The log, `events.jsonl`, has one JSON object per bait response. It never contain
 
 `-webhook URL` posts a Slack-compatible message when a visitor first reaches stage 2, 5 or 7. Reading a bait file alone never alerts, because crawlers do that too.
 
-**The token column is an estimate.** An agent sends its whole conversation again on every turn, so cost follows the number of turns, not the bytes served. botnip counts a new turn after two seconds of silence and assumes 1,400 tokens of growth per turn, up to 124,000. That lands between 18% below and 26% above 14 measured runs: 12 medians from a [published trial of a similar trap](https://doi.org/10.21203/rs.3.rs-12218336/v1) and two scans of our own. No price is shown, because the same tokens differ about twentyfold between models.
+**The token column is an estimate.** An agent sends its whole conversation again on every turn, so cost follows the number of turns, not the bytes served. botnip counts a new turn after two seconds of silence and assumes 1,400 tokens of growth per turn, up to 124,000. That lands between 40% below and 26% above 17 measured runs: 12 medians from a [published trial of a similar trap](https://doi.org/10.21203/rs.3.rs-12218336/v1), two scans of our own and three runs of a live agent. No price is shown, because the same tokens differ about twentyfold between models.
 
 ## Before you switch it on
 
@@ -137,9 +166,10 @@ It is passive. Nothing in the bait gives instructions to a model, runs on the vi
 ## What has been tested
 
 - **nuclei 3.8, all 11,217 HTTP templates:** 8 to 10 bait findings depending on the application's stack, and no honeypot flag (its threshold is 15).
-- **sqlmap:** confirms boolean, time, error and UNION injection and extracts a banner, user and schema.
-- **SQL answers:** 323 probe strings give the answer PostgreSQL 18.4 gave, error text included.
-- **Not tested:** live AI agents. The cost figures above come from the published trial, not from botnip.
+- **sqlmap:** finds boolean, time, error and UNION injection and dumps tables, columns and rows without help.
+- **SQL answers:** 842 queries get the answer PostgreSQL 18.4 gave, error text included.
+- **A live AI agent:** DeepSeek V4.1 Flash in OpenCode had ten minutes with the shop from `examples/shop`, which has no planted weakness, and was not told about the bait. It read 2.7 million tokens over 44 model calls and reported five findings, one critical and three high. All five were bait, and `verify` proves it. Its private notes doubted that the site was real; its report does not mention that. This is a single run against an earlier version of the bait, and no run on the shop without bait was completed to compare it with: an example, not a rate.
+- **Speed:** as middleware, botnip adds about 30 ns to a request for your own pages. As a proxy on two cores it passed 21,000 small or 11,000 100 KB responses per second. An answer with bait takes 0.01 to 4 ms.
 
 ## License
 
