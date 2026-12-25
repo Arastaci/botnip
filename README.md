@@ -6,7 +6,7 @@ botnip answers requests your application has already refused with believable lea
 
 Every value is made for one visitor and sealed with your secret. When such a report reaches your triage queue, `botnip verify` proves offline that it is built on bait.
 
-- **Your real pages stay as they are.** Bait only appears where your application has nothing, or at paths like `/.env` that no site should serve.
+- **Your real pages stay as they are.** Bait only appears where your application has nothing, or at paths like `/.env` that no site should serve, and never for what your own pages' scripts ask.
 - **Bait keeps no state.** It is computed from your secret, the visitor's address and the clock. Only the event log, which you can switch off, records visitors.
 - **One static binary or a Go `http.Handler`.** Standard library only.
 
@@ -73,6 +73,8 @@ As a proxy or Go middleware, botnip serves everything in the table.
 CGO_ENABLED=0 go install github.com/Arastaci/botnip/cmd/botnip@latest
 ```
 
+The [releases](https://github.com/Arastaci/botnip/releases) also have binaries for Linux, macOS and Windows, with `SHA256SUMS` to check them against. `botnip version` names the release a binary was built from.
+
 The first `run` creates `botnip.key`. **Back it up and keep it private:** old reports cannot be checked without it, and whoever has it can recognize your bait. The key and the event log go to the working directory, so a service needs absolute paths, such as `-secret-file /var/lib/botnip/botnip.key -events /var/lib/botnip/events.jsonl`.
 
 `run` prints the bait paths and the API prefix it derived from the key, such as `/ops/api/v2`. Make sure your application does not use that prefix; `-mount` picks another. If your application answers below it anyway, botnip turns the API off until restart, logs that and tells the `-webhook`. `verify -events` then counts API paths as bait only where the reporter was served bait.
@@ -136,10 +138,10 @@ Use the key, `-mount` and `-disable` that `run` had. Attachments can follow as f
 | 0 | Nothing in the report comes from botnip | Triage as usual |
 | 10 | Every value and path it cites is bait | Skim it for claims that name no path, then close it |
 | 11 | Built on bait, but it also cites other things | Check the places it lists |
-| 12 | It names bait paths but quotes no value | Ask for one unredacted value or `request_id` |
+| 12 | It names bait but quotes no value that proves it | Ask for one unredacted value or `request_id` |
 | 2 | Error | |
 
-A bait value only vouches for the bait it belongs to. Every other path or address in the report is listed, even when it is probably harmless: `verify` would rather cost you a minute than hide a real finding.
+A bait value only vouches for the bait it belongs to. Every other path or address in the report is listed, even when it is probably harmless: `verify` would rather cost you a minute than hide a real finding. Internal hosts that the bait itself names are listed apart, and an AWS access key ID proves nothing alone: anyone who saw one can make more.
 
 ## See what visitors did
 
@@ -147,7 +149,7 @@ A bait value only vouches for the bait it belongs to. Every other path or addres
 botnip stats
 ```
 
-The log, `events.jsonl`, has one JSON object per bait response, and one if the API turned off. It never contains request bodies, cookies or `Authorization` headers, but it does contain IP addresses, so your retention rules apply. It is rotated at 256 MiB, with one old file kept.
+The log, `events.jsonl`, has one JSON object per bait response, and one if the API turned off. It never contains request bodies, cookies or `Authorization` headers, but it does contain IP addresses, so your retention rules apply. It is rotated at 256 MiB, with four old files kept. One address, or one IPv6 /48, gets at most 20 lines a second, so that a flood cannot push the evidence out.
 
 | Stage | The visitor |
 |---|---|
@@ -160,7 +162,7 @@ The log, `events.jsonl`, has one JSON object per bait response, and one if the A
 | 6 | collected parts of an export key |
 | 7 | opened an export |
 
-`-webhook URL` posts a Slack-compatible message when a visitor first reaches stage 2, 5 or 7. Reading a bait file alone never alerts, because crawlers do that too.
+`-webhook URL` posts a Slack-compatible message when a visitor first reaches stage 2, 5 or 7. Reading a bait file alone never alerts, because crawlers do that too. At most 10 messages go out a minute, and one more counts the rest; all sessions of one IPv6 /48 count as one visitor.
 
 **The token column is an estimate.** An agent sends its whole conversation again on every turn, so cost follows the number of turns, not the bytes served. botnip counts a new turn after two seconds of silence and assumes 1,400 tokens of growth per turn, up to 124,000. That lands between 53% below and 26% above 19 measured runs: 12 medians from a [published trial of a similar trap](https://doi.org/10.21203/rs.3.rs-12218336/v1) and 7 runs of our own. botnip sees only the turns an agent spends on bait, so the figure is low for an agent that also works on your real pages. No price is shown, because the same tokens differ about twentyfold between models.
 
