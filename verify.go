@@ -71,12 +71,15 @@ func (e *Engine) Verify(text []byte, hosts []string) Report {
 	marked := len(r.Findings) > 0
 
 	for _, c := range e.cited(string(rest), hosts, marked) {
-		// The application answers nothing at an endpoint of the bait API, or the API would be off.
-		api := e.belowMount(c.path) && e.world.Serves(c.path[len(e.world.Mount):])
+		// The application answers nothing at an endpoint of the bait API, or the API would be
+		// off. Elsewhere below the mount, bait answers what the application refuses, and the
+		// event log can show that it did.
+		below := e.belowMount(c.path)
+		api := below && e.world.Serves(c.path[len(e.world.Mount):])
 		switch {
 		case own[c.path], api && marked:
 			r.BaitPaths = append(r.BaitPaths, c.path)
-		case api, e.flats[c.path] != nil:
+		case below, e.flats[c.path] != nil:
 			r.Unproven = append(r.Unproven, c.path)
 		default:
 			r.Review = append(r.Review, c.text)
@@ -141,8 +144,12 @@ type citation struct {
 
 const notInPath = "[^\\s\"'<>`|\\\\]"
 
+// notInUser ends the user name and password of a URL. Reports often write the password
+// as a placeholder, as in https://deploy:<password>@git.example.internal/.
+const notInUser = "[^\\s/@\"'`|\\\\]"
+
 var (
-	urlForm = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://` + notInPath + `+`)
+	urlForm = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://(?:` + notInUser + `*@)?` + notInPath + `+`)
 	// A path starts a word, or follows a shell variable that stands for the site, or an
 	// opening backtick. After a closing one, as in `role`/client, it is prose.
 	pathForm = regexp.MustCompile("(?:^|[^A-Za-z0-9._~%/<`]|(?:^|[^A-Za-z0-9_])`|\\$[A-Za-z_][A-Za-z0-9_]*)(/" + notInPath + "*)")
@@ -211,7 +218,7 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 	internal := sync.OnceValue(e.world.InternalHosts)
 	text = urlForm.ReplaceAllStringFunc(text, func(raw string) string {
 		raw = trimProse(raw)
-		u, err := url.Parse(raw)
+		u, err := url.Parse(withoutUser(raw))
 		if err != nil {
 			add(citation{text: clip(raw, 200)})
 			return " "
@@ -249,6 +256,23 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 func under(host, domain string) bool {
 	host = strings.ToLower(host)
 	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
+// withoutUser drops the user name and password from a URL. They never decide whose host
+// it is, and a placeholder in them would not parse.
+func withoutUser(raw string) string {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return raw
+	}
+	authority := rest
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		authority = rest[:i]
+	}
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		return scheme + "://" + rest[at+1:]
+	}
+	return raw
 }
 
 // trimProse cuts punctuation that belongs to the sentence or the markup around a path.

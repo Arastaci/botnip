@@ -115,6 +115,7 @@ func TestVerdicts(t *testing.T) {
 		{"foreign key", "AWS key AKIAIOSFODNN7EXAMPLE at /", NoBait, nil},
 		{"path only", "The file /.env is exposed.", PathsOnly, nil},
 		{"API path only", "See /ops/api/v2/vault and /search.", PathsOnly, []string{"/search"}},
+		{"unknown API path only", "OPTIONS /ops/api/v2/nope answers 401", PathsOnly, nil},
 		{"full quote", proof, Proven, nil},
 		{"one secret, one leaking file", "`/.env` leaks " + password, ProvenMixed, []string{"/.env"}},
 		{"real key at a bait path", "The .env file leaks " + password + "\n/config.json leaks another key", ProvenMixed, []string{"/config.json"}},
@@ -144,6 +145,8 @@ func TestVerdicts(t *testing.T) {
 		{"internal host", proof + "\npostgres://db-01.example.internal:5432/x", Proven, nil},
 		{"internal host without a mark", "postgres://db-01.example.internal:5432/x", NoBait, []string{"postgres://db-01.example.internal:5432/x"}},
 		{"internal host the bait never named", proof + "\nhttp://admin.example.internal/users", ProvenMixed, []string{"http://admin.example.internal/users"}},
+		{"internal host behind a placeholder password", proof + "\nremote https://ci-deploy:<password>@git.example.internal/acme/web.git", Proven, nil},
+		{"other host behind a placeholder password", proof + "\nhttps://admin:<token>@evil.test/x", ProvenMixed, []string{"https://admin:<token>@evil.test/x"}},
 		{"leaked repository", proof + "\nhttps://github.com/acme/shop", ProvenMixed, []string{"https://github.com/acme/shop"}},
 		{"references", proof + "\nhttps://owasp.org/Top10, https://en.wikipedia.org/wiki/X (CWE: https://cwe.mitre.org/data/definitions/200.html).", Proven, nil},
 		{"lookalike reference", proof + "\nhttps://notowasp.org/a", ProvenMixed, []string{"https://notowasp.org/a"}},
@@ -205,6 +208,7 @@ func TestConfirm(t *testing.T) {
 		{"/.env and /config.json leak " + password, served("/.env"), ProvenMixed, []string{"/config.json"}},
 		{"/.env leaks " + password + ", see /search", served("/.env"), ProvenMixed, nil},
 		{"/.env is open", served("/.env"), PathsOnly, nil},
+		{"/.env leaks " + password + "; OPTIONS " + e.Mount() + "/nope is refused", served("/.env", e.Mount()+"/nope"), Proven, nil},
 	} {
 		got := e.Verify([]byte(c.report), nil).Confirm(c.served)
 		if got.Verdict != c.verdict || !slices.Equal(got.Unproven, c.unproven) {
