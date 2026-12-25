@@ -175,14 +175,18 @@ func (k *Keys) BcryptHash(m Mark) string {
 }
 
 // PRF is the only source of pseudo-randomness in bait: same inputs, same bytes, forever.
-func (k *Keys) PRF(domain uint8, a, b, c uint32) [16]byte {
-	var x [16]byte
-	x[0] = domain
+func (k *Keys) PRF(domain uint8, a, b, c uint32) (x [16]byte) {
+	k.PRFInto(&x, domain, a, b, c)
+	return x
+}
+
+// PRFInto is PRF for a caller who has the memory already.
+func (k *Keys) PRFInto(x *[16]byte, domain uint8, a, b, c uint32) {
+	*x = [16]byte{domain}
 	binary.BigEndian.PutUint32(x[1:], a)
 	binary.BigEndian.PutUint32(x[5:], b)
 	binary.BigEndian.PutUint32(x[9:], c)
 	k.prf.Encrypt(x[:], x[:])
-	return x
 }
 
 const base62Digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"

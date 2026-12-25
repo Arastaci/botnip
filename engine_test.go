@@ -478,14 +478,3 @@ func TestNewRejectsBadOptions(t *testing.T) {
 		}
 	}
 }
-
-func BenchmarkOrdinaryRequest(b *testing.B) {
-	h := newEngine(b, Options{OnEvent: func(Event) {}}).Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	r := httptest.NewRequest("GET", "/api/products/1234?ref=home", nil)
-	r.Header.Set("Authorization", "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6IngifQ.e30.c2ln")
-	w := httptest.NewRecorder()
-	b.ReportAllocs()
-	for b.Loop() {
-		h.ServeHTTP(w, r)
-	}
-}

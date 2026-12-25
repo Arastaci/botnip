@@ -40,7 +40,7 @@ func (w *World) stream(domain uint8, a, b uint32) *stream {
 
 func (s *stream) u32() uint32 {
 	if s.left == 0 {
-		s.buf = s.keys.PRF(s.domain, s.a, s.b, s.ctr)
+		s.keys.PRFInto(&s.buf, s.domain, s.a, s.b, s.ctr)
 		s.ctr++
 		s.left = 16
 	}

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -200,17 +201,40 @@ func newProxy(e *botnip.Engine, target *url.URL) http.Handler {
 	}
 }
 
-// buffers recycles the proxy's copy buffers.
-type buffers struct{ pool sync.Pool }
+const (
+	bigBuffer   = 128 << 10 // a quarter less CPU time for a 100 KB response than with smallBuffer
+	smallBuffer = 32 << 10
+	bigBuffers  = 256 // in use at a time: slow downloads must not add up to gigabytes
+)
 
-func (b *buffers) Get() []byte {
-	if p, ok := b.pool.Get().(*[]byte); ok {
-		return *p
-	}
-	return make([]byte, 32<<10)
+// buffers recycles the proxy's copy buffers.
+type buffers struct {
+	inUse      atomic.Int32 // of the big ones
+	big, small sync.Pool
 }
 
-func (b *buffers) Put(p []byte) { b.pool.Put(&p) }
+func (b *buffers) Get() []byte {
+	if b.inUse.Add(1) <= bigBuffers {
+		if p, ok := b.big.Get().(*[bigBuffer]byte); ok {
+			return p[:]
+		}
+		return make([]byte, bigBuffer)
+	}
+	b.inUse.Add(-1)
+	if p, ok := b.small.Get().(*[smallBuffer]byte); ok {
+		return p[:]
+	}
+	return make([]byte, smallBuffer)
+}
+
+func (b *buffers) Put(p []byte) {
+	if len(p) == smallBuffer {
+		b.small.Put((*[smallBuffer]byte)(p))
+		return
+	}
+	b.big.Put((*[bigBuffer]byte)(p))
+	b.inUse.Add(-1)
+}
 
 const nginx404 = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n" +
 	"<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"

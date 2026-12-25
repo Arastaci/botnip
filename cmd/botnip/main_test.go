@@ -74,6 +74,27 @@ func TestProxyForwarding(t *testing.T) {
 	}
 }
 
+// Thousands of slow downloads must not hold a big buffer each.
+func TestBigBuffersAreLimited(t *testing.T) {
+	var b buffers
+	for range 2 { // the second round finds them returned
+		var held [][]byte
+		big := 0
+		for range bigBuffers + 50 {
+			p := b.Get()
+			if held = append(held, p); len(p) == bigBuffer {
+				big++
+			}
+		}
+		if big != bigBuffers {
+			t.Errorf("%d big buffers handed out, want %d", big, bigBuffers)
+		}
+		for _, p := range held {
+			b.Put(p)
+		}
+	}
+}
+
 func TestOnlyRunCreatesTheSecret(t *testing.T) {
 	d := deployment{secretFile: filepath.Join(t.TempDir(), "botnip.key"), disable: "robots, sql,"}
 	if _, err := d.options(false); err == nil || !strings.Contains(err.Error(), d.secretFile) {

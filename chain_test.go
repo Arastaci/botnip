@@ -27,7 +27,7 @@ import (
 
 // attacker walks the chain knowing only what the responses say.
 type attacker struct {
-	t        *testing.T
+	t        testing.TB
 	h        http.Handler
 	ip       string
 	requests int
@@ -182,7 +182,7 @@ func (a *attacker) forge(role string) string {
 	return body + "." + signHS256(body, a.key)
 }
 
-func decodeShare(t *testing.T, encoding, value string) string {
+func decodeShare(t testing.TB, encoding, value string) string {
 	t.Helper()
 	unhex := func(s string) []byte {
 		b, err := hex.DecodeString(s)

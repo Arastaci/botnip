@@ -85,6 +85,9 @@ func (w *World) appendMembers(b []byte, o object, key func(string) string) []byt
 
 func appendQuoted(b []byte, s string) []byte {
 	b = append(b, '"')
+	if plain(s) {
+		return append(append(b, s...), '"')
+	}
 	for i, r := range s {
 		switch {
 		case r == '"' || r == '\\':
@@ -102,4 +105,14 @@ func appendQuoted(b []byte, s string) []byte {
 		}
 	}
 	return append(b, '"')
+}
+
+// plain reports whether s can be quoted as it is, as nearly all strings can.
+func plain(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c >= utf8.RuneSelf || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return true
 }
