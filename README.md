@@ -6,7 +6,7 @@ botnip answers requests your application has already refused with believable lea
 
 Every value is made for one visitor and sealed with your secret. When such a report reaches your triage queue, `botnip verify` proves offline that it is built on bait.
 
-- **Your application always wins.** Bait only ever replaces a 404 or similar. A real file or route at the same path is served unchanged.
+- **Your real pages stay as they are.** Bait only appears where your application has nothing, or at paths like `/.env` that no site should serve.
 - **Nothing is stored about visitors.** All bait is computed from your secret, the visitor's address and the clock.
 - **One static binary or a Go `http.Handler`.** Standard library only.
 
@@ -35,16 +35,18 @@ The first `run` creates `botnip.key`. **Back it up and keep it private:** old re
 
 ### Next to nginx
 
-Ordinary traffic never reaches botnip. nginx asks your application first and hands over only what it refused.
+Ordinary traffic never reaches botnip, so this mode costs your real users nothing.
 
 ```sh
 botnip run -public-url https://shop.example.com
 botnip nginx -upstream http://127.0.0.1:3000 > /etc/nginx/snippets/botnip.conf
 ```
 
-Run both with the same key file. Include the snippet in your `server` block, above other regex locations. Use `-static` instead of `-upstream` if nginx serves the site from files. If botnip is down, the bait paths are plain 404s again.
+Run both with the same key file and include the snippet in your `server` block. `-upstream` only checks that your application does not use the API prefix; leave it out if there is no application to ask.
 
-If a CDN or load balancer sits in front of nginx, set up `real_ip` there. Otherwise all visitors look like one.
+This mode serves the API and the files that no site publishes on purpose: `.env`, `.git` and SQL dumps. nginx never looks for a real file at those paths, so the snippet cannot expose one that you have blocked. All other bait, such as `robots.txt` or an API specification, may have a real counterpart and needs one of the two modes below. To give agents a lead anyway, add a `Disallow:` line with the API prefix to your own `robots.txt`.
+
+If botnip is down, its paths are plain 404s. If a CDN or load balancer sits in front of nginx, set up `real_ip` there. Otherwise all visitors look like one.
 
 ### As a proxy
 
@@ -52,7 +54,7 @@ If a CDN or load balancer sits in front of nginx, set up `real_ip` there. Otherw
 botnip run -public-url https://shop.example.com -upstream http://127.0.0.1:3000
 ```
 
-Use this for single-page applications, which answer unknown paths with a page: only the proxy can tell that page from a real one. Name the proxies in front of it with `-trust-proxy`, so that it sees real client addresses.
+This mode serves all bait, also in front of single-page applications, which answer unknown paths with a page. All your traffic passes through it. Name the proxies in front of it with `-trust-proxy`, so that it sees real client addresses.
 
 ### As Go middleware
 

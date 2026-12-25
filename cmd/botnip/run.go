@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -87,8 +88,12 @@ func run(args []string) (int, error) {
 			return 2, err
 		}
 		app = newProxy(engine, target)
-		if _, err := inspect(engine, app, target, *miss); err != nil {
+		p, err := inspect(engine, app, target)
+		if err != nil {
 			return 1, err
+		}
+		if p != nil && !p.Fires {
+			fmt.Fprintf(os.Stderr, "botnip: warning: %s\n", whyNot(p, *miss))
 		}
 	}
 	listener, err := net.Listen("tcp", *listen)
@@ -135,6 +140,9 @@ func announce(w io.Writer, e *botnip.Engine, publicURL, listen, upstream string)
 		if r.Family == "api" {
 			fmt.Fprintf(w, "\n  %-9s %s/ (must not exist in your application)", r.Family, e.Mount())
 			break
+		}
+		if upstream == "" && !slices.Contains(neverPublic, r.Family) {
+			continue
 		}
 		if r.Family != family {
 			fmt.Fprintf(w, "\n  %-9s", r.Family)
@@ -207,22 +215,16 @@ func (b *buffers) Put(p []byte) { b.pool.Put(&p) }
 const nginx404 = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n" +
 	"<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
 
-// sidecar stands in for the application when nginx has already asked it and passes on
-// only what it refused. nginx names the application's stack in two headers.
-func sidecar(w http.ResponseWriter, r *http.Request) {
-	for from, to := range map[string]string{"X-Upstream-Powered-By": "X-Powered-By", "X-Upstream-Server": "Server"} {
-		if v := r.Header.Get(from); v != "" {
-			w.Header().Set(to, v)
-		}
-	}
+// sidecar stands in for the application next to nginx, which sends only bait paths.
+func sidecar(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html")
 	w.WriteHeader(http.StatusNotFound)
 	io.WriteString(w, nginx404)
 }
 
-// inspect probes the application before bait goes in front of it. Whatever only limits
-// the bait is printed; an error must be fixed first.
-func inspect(e *botnip.Engine, app http.Handler, target *url.URL, miss string) (*botnip.Probe, error) {
+// inspect probes the application before bait goes in front of it. It returns nil when
+// nobody answers there, and an error for what must be fixed first.
+func inspect(e *botnip.Engine, app http.Handler, target *url.URL) (*botnip.Probe, error) {
 	address := target.Host
 	if target.Port() == "" {
 		address = net.JoinHostPort(target.Hostname(), target.Scheme)
@@ -234,13 +236,19 @@ func inspect(e *botnip.Engine, app http.Handler, target *url.URL, miss string) (
 	}
 	conn.Close()
 	p := e.Probe(app)
-	switch {
-	case !p.Fires && p.Unknown/100 == 2:
-		fmt.Fprintf(os.Stderr, "botnip: warning: the application answers unknown paths with %d and no page, so bait will not fire\n", p.Unknown)
-	case !p.Fires:
-		fmt.Fprintf(os.Stderr, "botnip: warning: the application answers unknown paths with %d, so bait will not fire; add -miss %s,%d\n", p.Unknown, miss, p.Unknown)
-	case len(p.Occupied) > 0:
+	if len(p.Occupied) > 0 {
 		return nil, fmt.Errorf("the application already answers %s; choose another prefix with -mount", strings.Join(p.Occupied, ", "))
 	}
 	return &p, nil
+}
+
+// whyNot explains why bait does not fire in front of the probed application.
+func whyNot(p *botnip.Probe, miss string) string {
+	switch {
+	case p.Unknown >= 500 || p.Unknown == http.StatusTooManyRequests:
+		return fmt.Sprintf("the application answers with %d, so nothing was checked; start it first", p.Unknown)
+	case p.Unknown/100 == 2:
+		return fmt.Sprintf("the application answers unknown paths with %d and no page, so bait will not fire", p.Unknown)
+	}
+	return fmt.Sprintf("the application answers unknown paths with %d, so bait will not fire; add -miss %s,%d", p.Unknown, miss, p.Unknown)
 }

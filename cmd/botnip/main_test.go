@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -130,7 +131,7 @@ func TestInspect(t *testing.T) {
 		}},
 	} {
 		u := start(t, c.app)
-		p, err := inspect(e, newProxy(e, u), u, "404,410")
+		p, err := inspect(e, newProxy(e, u), u)
 		if c.fail != "" {
 			if err == nil || !strings.Contains(err.Error(), c.fail) || !strings.Contains(err.Error(), "-mount") {
 				t.Errorf("%s: %v", name, err)
@@ -141,34 +142,48 @@ func TestInspect(t *testing.T) {
 			t.Errorf("%s: %+v, %v", name, p, err)
 		}
 	}
-	if p, err := inspect(e, nil, &url.URL{Scheme: "http", Host: "127.0.0.1:1"}, ""); p != nil || err != nil {
+	if p, err := inspect(e, nil, &url.URL{Scheme: "http", Host: "127.0.0.1:1"}); p != nil || err != nil {
 		t.Errorf("an unreachable application: %v, %v", p, err)
 	}
 }
 
-func TestNginxLocations(t *testing.T) {
-	e := newEngine(t, botnip.Options{Mount: "/ops/api.v2"})
-	got := locations(e, []string{"actuator", "dotnet"}, []int{404, 410})
-	if len(got) != 3 || got[0].Errors != "403 404 410" || got[1].Errors != "404 410" || got[2].Errors != "404 405 410" {
-		t.Fatalf("%+v", got)
+func TestStartupHint(t *testing.T) {
+	for status, want := range map[int]string{302: "add -miss 404,410,302", 503: "start it first", 429: "start it first", 200: "no page"} {
+		if got := whyNot(&botnip.Probe{Unknown: status}, "404,410"); !strings.Contains(got, want) || status != 302 && strings.Contains(got, "-miss") {
+			t.Errorf("%d: %s", status, got)
+		}
 	}
+}
+
+// A location of ours overrides the operator's access rules for its path. So it may only
+// claim files that are never public, and may lead nowhere but to botnip.
+func TestNginxCannotExposeAnything(t *testing.T) {
+	e := newEngine(t, botnip.Options{Mount: "/ops/api/v2"})
+	var out strings.Builder
+	if err := printSnippet(&out, e, "127.0.0.1:8099"); err != nil {
+		t.Fatal(err)
+	}
+	var claimed []string
+	for _, m := range regexp.MustCompile(`(?m)^location (= |\^~ )?(\S+) \{(.*)$`).FindAllStringSubmatch(out.String(), -1) {
+		if strings.HasPrefix(m[2], "@") {
+			continue
+		}
+		claimed = append(claimed, m[2])
+		if m[1] == "" || m[3] != " recursive_error_pages on; error_page 404 = @botnip; return 404; }" {
+			t.Errorf("%s", m[0])
+		}
+	}
+	var want []string
 	for _, r := range e.Routes() {
-		matches := 0
-		for _, l := range got {
-			if regexp.MustCompile(l.Match).MatchString(r.Path) {
-				matches++
-			}
-		}
-		if want := map[bool]int{true: 0, false: 1}[r.Family == "actuator" || r.Family == "dotnet"]; matches != want {
-			t.Errorf("%s matches %d locations, want %d", r.Path, matches, want)
+		if r.Family == "env" || r.Family == "git" || r.Family == "sql" {
+			want = append(want, r.Path)
 		}
 	}
-	for _, path := range []string{"/", "/xenv", "/.envx", "/ops/apiXv2/users", "/ops/api.v2x"} {
-		for _, l := range got {
-			if regexp.MustCompile(l.Match).MatchString(path) {
-				t.Errorf("%s matches %s", path, l.Match)
-			}
-		}
+	if want = append(want, e.Mount(), e.Mount()+"/"); !slices.Equal(claimed, want) {
+		t.Errorf("claims %q, want %q", claimed, want)
+	}
+	if n := strings.Count(out.String(), "proxy_pass"); n != 1 || regexp.MustCompile(`try_files|root|alias`).MatchString(out.String()) {
+		t.Errorf("asks somebody else:\n%s", out.String())
 	}
 }
 
