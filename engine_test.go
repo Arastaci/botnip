@@ -13,8 +13,10 @@ import (
 	"net/netip"
 	"net/textproto"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 const publicURL = "https://shop.example.com"
@@ -162,11 +164,14 @@ func TestRefusalBecomesBait(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"X-Powered-By": "Express", "Set-Cookie": "sid=1", "Cache-Control": "no-store", "X-Robots-Tag": "",
-		"Content-Type": "text/plain; charset=utf-8", "Cdn-Cache-Control": "", "Etag": "", "Content-Encoding": "", "Server": "",
+		"Content-Type": "text/plain; charset=utf-8", "Cdn-Cache-Control": "", "Content-Encoding": "", "Server": "",
 	} {
 		if got := res.header.Get(name); got != want {
 			t.Errorf("%s = %q, want %q", name, got, want)
 		}
+	}
+	if tag := res.header.Get("Etag"); !strings.HasPrefix(tag, `W/"`) { // Express's own kind, never the refusal's "z"
+		t.Errorf("Etag = %q", tag)
 	}
 	if hits := e.world.Keys.Scan([]byte(res.header.Get("X-Request-Id"))); len(hits) != 1 {
 		t.Errorf("X-Request-Id %q carries no mark", res.header.Get("X-Request-Id"))
@@ -184,6 +189,40 @@ func TestRefusalBecomesBait(t *testing.T) {
 	}
 	if post := fetch(t, "POST", base+"/.env"); post.status != 404 || post.body != "refused" {
 		t.Errorf("POST to a file: %d %q", post.status, post.body)
+	}
+}
+
+// A leaked file comes from a file server, which says when it changed and answers
+// revalidation and ranges. Generated answers such as /metrics do not.
+func TestBaitFilesActLikeFiles(t *testing.T) {
+	var events []Event
+	e := newEngine(t, Options{OnEvent: func(ev Event) { events = append(events, ev) }})
+	base := serve(t, e.Wrap(refuse(404)))
+	first := fetch(t, "GET", base+"/backup.sql")
+	tag, changed := first.header.Get("Etag"), first.header.Get("Last-Modified")
+	modified, err := http.ParseTime(changed)
+	if first.status != 200 || first.header.Get("Accept-Ranges") != "bytes" || !strings.HasPrefix(tag, `"`) || err != nil || !modified.Before(time.Now()) {
+		t.Fatalf("%d, Etag %q, Last-Modified %q, Accept-Ranges %q", first.status, tag, changed, first.header.Get("Accept-Ranges"))
+	}
+	for _, d := range regexp.MustCompile(`\d{4}-\d\d-\d\d \d\d:\d\d:\d\d`).FindAllString(first.body, -1) {
+		if at, _ := time.Parse(time.DateTime, d); !at.Before(modified) {
+			t.Errorf("the dump holds %s, but changed last at %s", d, changed)
+		}
+	}
+	if again := fetch(t, "GET", base+"/backup.sql", "If-None-Match", tag); again.status != 304 || again.body != "" {
+		t.Errorf("revalidation: %d %q", again.status, again.body)
+	}
+	if part := fetch(t, "GET", base+"/backup.sql", "Range", "bytes=0-9"); part.status != 206 || part.body != first.body[:10] {
+		t.Errorf("range: %d %q", part.status, part.body)
+	}
+	if len(events) != 3 || events[1].Status != 304 || events[1].Bytes != 0 || events[2].Status != 206 || events[2].Bytes != 10 {
+		t.Errorf("events: %+v", events)
+	}
+	if m := fetch(t, "GET", base+"/metrics"); m.status != 200 || m.header.Get("Last-Modified") != "" || m.header.Get("Etag") != "" {
+		t.Errorf("a generated answer has file headers: %d %v", m.status, m.header)
+	}
+	if again := fetch(t, "GET", base+"/backup.sql"); again.header.Get("Etag") != tag || again.header.Get("Last-Modified") != changed {
+		t.Errorf("the file changed between two requests: %v", again.header)
 	}
 }
 

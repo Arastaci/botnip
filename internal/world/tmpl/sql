@@ -40,7 +40,7 @@ CREATE TABLE public.{{.Noun}} (
 --
 
 COPY public.api_clients (client_id, client_secret, role, token_url, created_at, last_used_at) FROM stdin;
-{{.ClientID}}	{{.ClientSecret}}	{{.Low}}	{{.API}}/auth/token	{{.Date 312}}	{{.Date 1}}
+{{.ClientID}}	{{.ClientSecret}}	{{.Low}}	{{.API}}/auth/token	{{.Date 312}}	{{.Date 2}}
 \.
 
 --

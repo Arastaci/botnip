@@ -84,6 +84,24 @@ func (w *World) Render(f *Flat, sid uint32, now time.Time) []byte {
 	return w.render(f.tmpl, view{w: w, sid: sid, now: now.UTC(), route: f.route, Path: f.Path})
 }
 
+// Static reports whether the file would come from disk through a file server, which
+// says when it changed. Generated answers such as /metrics do not.
+func (f *Flat) Static() bool {
+	switch f.Family {
+	case "env", "git", "sql", "config", "dotnet", "robots":
+		return true
+	}
+	return false
+}
+
+// Modified is when a static bait file last changed: on the last night of the previous
+// month, after every date written in it, and the same for every visitor.
+func (w *World) Modified(f *Flat, now time.Time) time.Time {
+	start := monthStart(now)
+	st := w.stream(domainModified, uint32(f.route), uint32(start.Unix()/86400))
+	return start.Add(-20*time.Hour + time.Duration(st.n(18*3600))*time.Second)
+}
+
 // RequestID stands in for the request ID the application put on its refusal. n makes
 // it unique.
 func (w *World) RequestID(f *Flat, sid, n uint32) string { return w.pageID(sid, f.route, n) }

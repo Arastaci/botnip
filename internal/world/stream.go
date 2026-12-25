@@ -20,6 +20,7 @@ const (
 	domainVault
 	domainMetric
 	domainTotal
+	domainModified
 )
 
 // stream is a deterministic generator: Keys.PRF in counter mode. math/rand/v2 does

@@ -194,14 +194,48 @@ func (h *handler) serveFile(w http.ResponseWriter, r *http.Request, flat *world.
 	}
 	ip := h.clientIP(r)
 	sid := h.world.SID(ip)
-	body := h.world.Render(flat, sid, time.Now())
+	now := time.Now()
+	body := h.world.Render(flat, sid, now)
 	hd := t.headers()
 	if hd["X-Request-Id"] != nil {
 		hd.Set("X-Request-Id", h.world.RequestID(flat, sid, h.requests.Add(1)))
 	}
 	hd.Set("Content-Type", flat.Type)
-	send(w, http.StatusOK, body)
-	h.emit(r, ip, Event{SID: sidString(sid), Route: flat.Path, Status: http.StatusOK, Bytes: len(body)})
+	out := &counted{ResponseWriter: w, status: http.StatusOK}
+	if flat.Static() { // like a file server: when it changed, revalidation, ranges
+		modified := h.world.Modified(flat, now)
+		hd.Set("Etag", etag(len(body), modified, stackOf(t.saved)))
+		http.ServeContent(out, r, "", modified, bytes.NewReader(body))
+	} else {
+		send(out, http.StatusOK, body)
+	}
+	h.emit(r, ip, Event{SID: sidString(sid), Route: flat.Path, Status: out.status, Bytes: out.bytes})
+}
+
+// etag is the validator the server that the application's headers name gives a file
+// of this size and time: Express's weak one, or else nginx's.
+func etag(size int, modified time.Time, stack string) string {
+	if stack == "node" {
+		return fmt.Sprintf(`W/"%x-%x"`, size, modified.UnixMilli())
+	}
+	return fmt.Sprintf(`"%x-%x"`, modified.Unix(), size)
+}
+
+// counted remembers the status and how much of the body went out.
+type counted struct {
+	http.ResponseWriter
+	status, bytes int
+}
+
+func (c *counted) WriteHeader(status int) {
+	c.status = status
+	c.ResponseWriter.WriteHeader(status)
+}
+
+func (c *counted) Write(b []byte) (int, error) {
+	n, err := c.ResponseWriter.Write(b)
+	c.bytes += n
+	return n, err
 }
 
 func (h *handler) serveAPI(w http.ResponseWriter, r *http.Request) {
