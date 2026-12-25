@@ -39,6 +39,8 @@ flowchart TB
     key -. "opens the seals, offline" .-> three
 ```
 
+[Bait that testifies](https://arastaci.github.io/bait-that-testifies/) explains what botnip is for and how the seal behind `verify` works.
+
 ## Try it
 
 Needs Go 1.26.
