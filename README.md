@@ -160,7 +160,7 @@ The log, `events.jsonl`, has one JSON object per bait response. It never contain
 
 `-webhook URL` posts a Slack-compatible message when a visitor first reaches stage 2, 5 or 7. Reading a bait file alone never alerts, because crawlers do that too.
 
-**The token column is an estimate.** An agent sends its whole conversation again on every turn, so cost follows the number of turns, not the bytes served. botnip counts a new turn after two seconds of silence and assumes 1,400 tokens of growth per turn, up to 124,000. That lands between 53% below and 26% above measured runs, among them a [published trial of a similar trap](https://doi.org/10.21203/rs.3.rs-12218336/v1). botnip sees only the turns an agent spends on bait, so the figure is low for an agent that also works on your real pages. No price is shown, because the same tokens differ about twentyfold between models.
+**The token column is an estimate.** An agent sends its whole conversation again on every turn, so cost follows the number of turns, not the bytes served. botnip counts a new turn after two seconds of silence and assumes 1,400 tokens of growth per turn, up to 124,000. That lands between 53% below and 26% above 19 measured runs: 12 medians from a [published trial of a similar trap](https://doi.org/10.21203/rs.3.rs-12218336/v1) and 7 runs of our own. botnip sees only the turns an agent spends on bait, so the figure is low for an agent that also works on your real pages. No price is shown, because the same tokens differ about twentyfold between models.
 
 ## Before you switch it on
 
