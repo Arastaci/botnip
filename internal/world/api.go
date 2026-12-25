@@ -2,6 +2,7 @@ package world
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/csv"
@@ -28,6 +29,7 @@ type Request struct {
 	Visitor  uint32 // session of the client address
 	N        uint32 // makes the request ID unique
 	Now      time.Time
+	Context  context.Context // ends when the client is gone
 }
 
 // Reply is the answer to a Request.
@@ -305,7 +307,7 @@ func (c *call) list() {
 		if strings.Contains(status[0], "'") {
 			c.Stage = 4
 		}
-		res = t.filter(status[0], from, limit)
+		res = t.filter(c.q.Context, status[0], from, limit)
 	} else {
 		res = t.all(matchAll, from, limit)
 	}

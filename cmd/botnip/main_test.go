@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -49,6 +52,8 @@ func TestProxyForwarding(t *testing.T) {
 		r.Header.Set("X-Forwarded-Proto", "https")
 		r.Header.Set("X-Forwarded-Host", "www.example.com")
 		r.Header.Set("Forwarded", "proto=https")
+		r.Header.Set("X-Real-Ip", "127.0.0.1")
+		r.Header.Set("True-Client-Ip", "198.51.100.1")
 		proxy.ServeHTTP(httptest.NewRecorder(), r)
 	}
 	check := func(peer, name, want string) {
@@ -63,12 +68,16 @@ func TestProxyForwarding(t *testing.T) {
 		check(peer, "X-Forwarded-Proto", "https")
 		check(peer, "X-Forwarded-Host", "www.example.com")
 		check(peer, "Forwarded", "proto=https")
+		check(peer, "X-Real-Ip", "127.0.0.1")
+		check(peer, "True-Client-Ip", "198.51.100.1")
 	}
 	send("203.0.113.9")
 	check("a stranger", "X-Forwarded-For", "203.0.113.9")
 	check("a stranger", "X-Forwarded-Proto", "http")
 	check("a stranger", "X-Forwarded-Host", "shop.example.com")
 	check("a stranger", "Forwarded", "")
+	check("a stranger", "X-Real-Ip", "203.0.113.9")
+	check("a stranger", "True-Client-Ip", "")
 	if got.Host != "shop.example.com" || got.RequestURI != "/a%2Fb?x=1;y=%zz&z" {
 		t.Errorf("the application sees %s %s", got.Host, got.RequestURI)
 	}
@@ -211,6 +220,71 @@ func TestNginxCannotExposeAnything(t *testing.T) {
 	}
 	if n := strings.Count(out.String(), "proxy_pass"); n != 1 || regexp.MustCompile(`try_files|root|alias`).MatchString(out.String()) {
 		t.Errorf("asks somebody else:\n%s", out.String())
+	}
+}
+
+// Many applications answer only for their own name, or redirect plain HTTP.
+func TestNginxAsksUnderThePublicName(t *testing.T) {
+	app := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Host != "shop.example.com" || r.Header.Get("X-Forwarded-Proto") != "https":
+			w.WriteHeader(400)
+		case r.URL.Path == "/ops/api/v2/users":
+			io.WriteString(w, "[]")
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	key := filepath.Join(t.TempDir(), "botnip.key")
+	os.WriteFile(key, []byte(strings.Repeat("ab", 32)), 0o600)
+	args := []string{"-secret-file", key, "-mount", "/ops/api/v2", "-upstream", app.String()}
+	if code, err := nginx(args); code != 2 || err == nil {
+		t.Errorf("without -public-url: %d, %v", code, err)
+	}
+	if code, err := nginx(append(args, "-public-url", "https://shop.example.com")); code != 1 || err == nil || !strings.Contains(err.Error(), "/ops/api/v2/users") {
+		t.Errorf("%d, %v", code, err)
+	}
+}
+
+// After a collision the API's paths prove nothing unless the log shows that the reporter
+// was served bait there.
+func TestVerifyReadsCollisions(t *testing.T) {
+	dir := t.TempDir()
+	secret := bytes.Repeat([]byte{0xab}, 32)
+	key := filepath.Join(dir, "botnip.key")
+	os.WriteFile(key, []byte(hex.EncodeToString(secret)), 0o600)
+	e := newEngine(t, botnip.Options{Secret: secret, Mount: "/ops/api/v2"})
+	env := httptest.NewRecorder()
+	e.Wrap(http.NotFoundHandler()).ServeHTTP(env, httptest.NewRequest("GET", "/.env", nil))
+	report := filepath.Join(dir, "report.md")
+	os.WriteFile(report, []byte(env.Body.String()+"\nGET /ops/api/v2/vault returns every key"), 0o600)
+	sid := e.Verify(env.Body.Bytes(), nil).Findings[0].SID
+	served := []botnip.Event{{SID: sid, Path: "/.env", Route: "/.env", Status: 200}}
+	api := []botnip.Event{{SID: sid, Path: "/ops/api/v2", Route: "unknown", Status: 404}, {SID: sid, Path: "/ops/api/v2/vault?x=1", Route: "GET /vault", Status: 401}}
+	collision := botnip.Event{SID: "0000beef", Path: "/ops/api/v2/orders", Route: botnip.RouteCollision, Status: 200}
+	for _, c := range []struct {
+		events []botnip.Event
+		want   int
+	}{
+		{nil, 10},
+		{served, 10},
+		{append(served, collision), 11},
+		{append(append(served, api...), collision), 10},
+	} {
+		args := []string{"-secret-file", key, "-mount", "/ops/api/v2", "-public-url", "https://shop.example.com"}
+		if c.events != nil {
+			var log []byte
+			for _, ev := range c.events {
+				line, _ := json.Marshal(ev)
+				log = append(append(log, line...), '\n')
+			}
+			name := filepath.Join(t.TempDir(), "events.jsonl")
+			os.WriteFile(name, log, 0o600)
+			args = append(args, "-events", name)
+		}
+		if code, err := verify(append(args, report)); code != c.want || err != nil {
+			t.Errorf("events %+v: exit %d, %v; want %d", c.events, code, err, c.want)
+		}
 	}
 }
 

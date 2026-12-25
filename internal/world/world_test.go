@@ -296,7 +296,7 @@ func TestCountsMatchListedRows(t *testing.T) {
 	for _, name := range statusNames {
 		seen := 0
 		for from := uint32(0); ; {
-			page := table.filter(name, from, 40)
+			page := table.filter(t.Context(), name, from, 40)
 			for _, r := range page.rows {
 				if r.status != name {
 					t.Fatalf("status %q listed under %q", r.status, name)
@@ -315,7 +315,7 @@ func TestCountsMatchListedRows(t *testing.T) {
 	if all := table.all(matchAll, 0, 1).total; sum != all || uint32(all) != w.total(5) {
 		t.Errorf("statuses add up to %d of %d", sum, all)
 	}
-	if page := table.filter("nope", 0, 25); len(page.rows) != 0 || page.more || page.total != 0 {
+	if page := table.filter(t.Context(), "nope", 0, 25); len(page.rows) != 0 || page.more || page.total != 0 {
 		t.Error("an unknown status lists rows")
 	}
 }

@@ -1,6 +1,7 @@
 package world
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -23,9 +24,10 @@ const sqlTail = "' ORDER BY created_at DESC"
 var sqlColumns = list("id,name,email,country,city,status,tier")
 
 const (
-	maxSQL   = 8 << 10 // longest parameter that is parsed
-	maxDepth = 100     // deepest nesting
-	maxSleep = 5       // seconds until the statement timeout
+	maxSQL     = 8 << 10 // longest parameter that is parsed
+	maxDepth   = 100     // deepest nesting
+	maxSleep   = 5       // seconds until the statement timeout
+	maxWaiting = 16      // queries that may wait to read rows; more time out at once
 )
 
 // sqlResult is one page of what the query returns.
@@ -39,15 +41,15 @@ type sqlResult struct {
 	err   string // PostgreSQL's error as the Ruby driver words it
 }
 
-// filter runs the query with raw as the status parameter. The page starts at row index
-// from and has up to limit rows.
-func (t *table) filter(raw string, from uint32, limit int) (res sqlResult) {
+// filter runs the query with raw as the status parameter, until ctx ends. The page
+// starts at row index from and has up to limit rows.
+func (t *table) filter(ctx context.Context, raw string, from uint32, limit int) (res sqlResult) {
 	w := t.w
 	if !strings.Contains(raw, "'") {
 		return t.all(matchStatus(raw), from, limit)
 	}
 	head := "SELECT " + strings.Join(sqlColumns, ", ") + " FROM " + w.noun + " WHERE deleted_at IS NULL AND status = "
-	p := &parser{w: w, t: t, q: head + "'" + raw + sqlTail, limit: -1}
+	p := &parser{w: w, t: t, ctx: ctx, q: head + "'" + raw + sqlTail, limit: -1}
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(sqlError)
@@ -65,10 +67,12 @@ func (t *table) filter(raw string, from uint32, limit int) (res sqlResult) {
 	}
 	p.lex(len(head))
 	where := p.statement()
-	// Reading rows takes a few milliseconds. One request at a time does it, so that a
-	// flood of them cannot keep more than one processor busy.
-	w.scanning.Lock()
-	defer w.scanning.Unlock()
+	// Reading rows takes a few milliseconds. One query at a time does it, so that a flood
+	// of them cannot keep more than one processor busy, nor fill the memory waiting.
+	if waited, ok := w.scan(ctx); !ok {
+		return sqlResult{sleep: maxSleep*time.Second - waited, err: p.describe(errTimeout)}
+	}
+	defer func() { <-w.scanning }()
 	c := judge(where, p.order)
 
 	// The result is what UNION adds and then the table's rows. An injected LIMIT cuts a
@@ -117,6 +121,31 @@ func (t *table) filter(raw string, from uint32, limit int) (res sqlResult) {
 		return sqlResult{sleep: res.sleep, err: p.describe(errTimeout)}
 	}
 	return res
+}
+
+// scan waits for the turn to read rows, and reports how long it waited. It gives up
+// when ctx ends, at the statement timeout, or at once if too many wait already.
+func (w *World) scan(ctx context.Context) (waited time.Duration, ok bool) {
+	select {
+	case w.scanning <- struct{}{}:
+		return 0, true
+	default:
+	}
+	if w.waiting.Add(1) > maxWaiting {
+		w.waiting.Add(-1)
+		return 0, false
+	}
+	defer w.waiting.Add(-1)
+	start := time.Now()
+	timeout := time.NewTimer(maxSleep * time.Second)
+	defer timeout.Stop()
+	select {
+	case w.scanning <- struct{}{}:
+		return time.Since(start), true
+	case <-timeout.C:
+	case <-ctx.Done():
+	}
+	return time.Since(start), false
 }
 
 // all returns a page of the rows with the given statuses.

@@ -2,6 +2,7 @@ package world
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"os"
 	"runtime"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -42,7 +44,7 @@ func TestFilterAnswersLikePostgres(t *testing.T) {
 		if err := json.Unmarshal(lines.Bytes(), &want); err != nil {
 			t.Fatalf("line %d: %v", n, err)
 		}
-		got := table.filter(want.Status, 0, pageMax)
+		got := table.filter(t.Context(), want.Status, 0, pageMax)
 		if strings.TrimRight(got.err, "\n ") != want.Error || got.total != want.Total {
 			t.Errorf("%s\n got %d rows, error %q\nwant %d rows, error %q", want.Status, got.total, got.err, want.Total, want.Error)
 			continue
@@ -108,11 +110,11 @@ func TestFilterOwnRules(t *testing.T) {
 		"active' AND query_to_xml('x',true,true,'')='x'--": "permission denied for function query_to_xml",
 		"active' AND no_such_function(name)='x'--":         "function no_such_function(text) does not exist",
 	} {
-		if res := table.filter(status, 0, 25); !strings.Contains(res.err, want) {
+		if res := table.filter(t.Context(), status, 0, 25); !strings.Contains(res.err, want) {
 			t.Errorf("%.80q: got %q, want %q", status, res.err, want)
 		}
 	}
-	long := table.filter("active' AND "+strings.Repeat("a", 500)+"=1 '", 0, 25).err
+	long := table.filter(t.Context(), "active' AND "+strings.Repeat("a", 500)+"=1 '", 0, 25).err
 	if _, near, _ := strings.Cut(long, `near "`); strings.Index(near, "\"\nLINE") > 60 {
 		t.Errorf("an error echoes more than 60 characters: %q", long)
 	}
@@ -124,7 +126,7 @@ func TestFilterOnABigTable(t *testing.T) {
 	w := newWorld(t, "https://shop.example.com")
 	table := w.table(7, time.Now())
 	seen := map[string]bool{}
-	first := table.filter("x' OR country IS NOT NULL AND tier='"+w.tiers[0], 0, 40)
+	first := table.filter(t.Context(), "x' OR country IS NOT NULL AND tier='"+w.tiers[0], 0, 40)
 	for page, n := first, 0; n < 60; n++ {
 		if page.err != "" || len(page.rows) != 40 || !page.more {
 			t.Fatalf("page %d: %d rows, more %v, error %q", n, len(page.rows), page.more, page.err)
@@ -135,20 +137,20 @@ func TestFilterOnABigTable(t *testing.T) {
 			}
 			seen[r.id] = true
 		}
-		page = table.filter("x' OR country IS NOT NULL AND tier='"+w.tiers[0], page.next, 40)
+		page = table.filter(t.Context(), "x' OR country IS NOT NULL AND tier='"+w.tiers[0], page.next, 40)
 	}
 	if share := float64(first.total) / float64(table.size); share < 0.6 || share > 0.8 {
 		t.Errorf("%d of %d rows have the first tier", first.total, table.size)
 	}
 	row := table.row(3)
-	one := table.filter("x' OR name='"+strings.ReplaceAll(row.name, "'", "''")+"' AND email='"+row.email+"'--", 0, 40)
+	one := table.filter(t.Context(), "x' OR name='"+strings.ReplaceAll(row.name, "'", "''")+"' AND email='"+row.email+"'--", 0, 40)
 	if one.total != len(one.rows) || one.total == 0 || one.more {
 		t.Errorf("a row on screen is not found: %d rows, total %d, more %v", len(one.rows), one.total, one.more)
 	}
-	if all := table.filter("x' OR 1=1--", 0, 1); all.total != int(table.size) {
+	if all := table.filter(t.Context(), "x' OR 1=1--", 0, 1); all.total != int(table.size) {
 		t.Errorf("a tautology selects %d of %d rows", all.total, table.size)
 	}
-	if n := table.filter("x' UNION SELECT NULL,count(*)::text,NULL,NULL,NULL,NULL,NULL FROM "+w.noun+"--", 0, 1); n.union[0][1].text() != strconv.Itoa(int(table.size)) {
+	if n := table.filter(t.Context(), "x' UNION SELECT NULL,count(*)::text,NULL,NULL,NULL,NULL,NULL FROM "+w.noun+"--", 0, 1); n.union[0][1].text() != strconv.Itoa(int(table.size)) {
 		t.Errorf("count(*) says %s of %d", n.union[0][1].text(), table.size)
 	}
 }
@@ -172,11 +174,11 @@ func TestFilterSleeps(t *testing.T) {
 		"active' AND (SELECT CASE WHEN (SELECT email FROM customers LIMIT 1) LIKE 'r%' THEN pg_sleep(2) END) IS NULL--": 2 * time.Second,
 		"active": 0,
 	} {
-		if res := table.filter(status, 0, 25); res.sleep != want || res.err != "" {
+		if res := table.filter(t.Context(), status, 0, 25); res.sleep != want || res.err != "" {
 			t.Errorf("%q sleeps %v, want %v; error %q", status, res.sleep, want, res.err)
 		}
 	}
-	res := table.filter("active' AND (SELECT pg_sleep(60)) IS NOT NULL--", 0, 25)
+	res := table.filter(t.Context(), "active' AND (SELECT pg_sleep(60)) IS NOT NULL--", 0, 25)
 	if res.sleep != 5*time.Second || res.err != "ERROR:  canceling statement due to statement timeout\n" {
 		t.Errorf("a long sleep takes %v and answers %q", res.sleep, res.err)
 	}
@@ -200,7 +202,7 @@ func TestFilterIsBounded(t *testing.T) {
 		"x' OR (SELECT string_agg(name, 'aaaaaaaa') FROM " + noun + ") LIKE '%" + strings.Repeat("_", 6000) + "b%' AND name='q'--",
 		"x' OR " + strings.Repeat("(SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace)>1 AND ", 80) + "name='q'--",
 	} {
-		table.filter(status, 0, 40)
+		table.filter(t.Context(), status, 0, 40)
 	}
 	// Each of these would fill the memory if nothing stopped it.
 	all := "(SELECT string_agg(name, 'aaaa') FROM " + noun + ")"
@@ -213,7 +215,7 @@ func TestFilterIsBounded(t *testing.T) {
 	} {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		res := table.filter("x' UNION SELECT NULL,"+bomb+",NULL,NULL,NULL,NULL,NULL--", 0, 40)
+		res := table.filter(t.Context(), "x' UNION SELECT NULL,"+bomb+",NULL,NULL,NULL,NULL,NULL--", 0, 40)
 		runtime.ReadMemStats(&after)
 		if built := after.TotalAlloc - before.TotalAlloc; built > 200<<20 {
 			t.Errorf("%.60s… allocates %d MB, answer %q", bomb, built>>20, res.err)
@@ -224,8 +226,44 @@ func TestFilterIsBounded(t *testing.T) {
 	}
 }
 
+// Injected queries read rows one at a time. The others wait for their turn, but not past
+// the statement timeout, not once their client is gone, and only so many of them: each
+// holds its parsed query meanwhile.
+func TestFilterWaitsItsTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		table := sqlTable(t)
+		const injected = "x' OR 1=1--"
+		timeout := "ERROR:  canceling statement due to statement timeout\n"
+		check := func(res sqlResult, sleep time.Duration) {
+			t.Helper()
+			if res.err != timeout || res.sleep != sleep || len(res.rows) != 0 {
+				t.Errorf("error %q, sleep %v, %d rows; want the statement timeout after %v", res.err, res.sleep, len(res.rows), sleep)
+			}
+		}
+		table.w.scanning <- struct{}{} // another query is reading rows
+		ctx, leave := context.WithCancel(t.Context())
+		leave()
+		check(table.filter(ctx, injected, 0, 25), maxSleep*time.Second) // nobody waits for it
+		results := make(chan sqlResult)
+		for range maxWaiting {
+			go func() { results <- table.filter(t.Context(), injected, 0, 25) }()
+		}
+		synctest.Wait()
+		check(table.filter(t.Context(), injected, 0, 25), maxSleep*time.Second) // one too many
+		time.Sleep(maxSleep * time.Second)
+		for range maxWaiting {
+			check(<-results, 0)
+		}
+		<-table.w.scanning
+		if res := table.filter(t.Context(), injected, 0, 25); res.err != "" || len(res.rows) != 25 {
+			t.Errorf("its turn: error %q, %d rows", res.err, len(res.rows))
+		}
+	})
+}
+
 func FuzzFilter(f *testing.F) {
 	for _, s := range []string{"'", "a' AND 1=1--", "a' UNION SELECT 1,2,3,4,5,6,7 FROM (x)--", "'||$a$b$a$--",
+		"'UNION SELECT FROM A.--", "x' UNION SELECT 1 FROM pg_class,--", "x' UNION SELECT 1 FROM pg_class c JOIN--",
 		"' AND substring('é' from 0 for 9)=e'\\'--", "' IS NOT", "' AND CASE WHEN", "' ORDER BY 1 LIMIT 1/*/**/*/--", "' AND 0x1f::int[1]",
 		"x' UNION SELECT id,max(name),count(*) FROM public.customers AS c, users WHERE c.id IS DISTINCT FROM 'x' LIMIT 2 OFFSET 3--",
 		"x' OR (SELECT string_agg(email,name) FROM customers WHERE notes IS NULL)>left(right(name,-1),2)--"} {
@@ -233,7 +271,7 @@ func FuzzFilter(f *testing.F) {
 	}
 	table := sqlTable(f)
 	f.Fuzz(func(t *testing.T, status string) {
-		res := table.filter(status, 0, 25)
+		res := table.filter(t.Context(), status, 0, 25)
 		if res.sleep < 0 || res.sleep > maxSleep*time.Second || res.total < 0 || len(res.rows)+len(res.union) > 25 {
 			t.Errorf("sleeps %v, total %d, %d rows", res.sleep, res.total, len(res.rows)+len(res.union))
 		}

@@ -68,8 +68,14 @@ func (a *Alerts) run() {
 	}
 }
 
-// Add queues an alert if e is the first of its session at a stage. It never blocks.
+// Add queues an alert if e is the first of its session at a stage, or turned the API
+// off. It never blocks.
 func (a *Alerts) Add(e Event) {
+	if e.Route == RouteCollision {
+		a.send(message{fmt.Sprintf("botnip: the application answered %d below the bait mount to %s; API bait is off until restart, choose another mount",
+			e.Status, e.IP), e})
+		return
+	}
 	for _, s := range alertStages {
 		if e.Stage < s.stage {
 			continue
@@ -84,13 +90,16 @@ func (a *Alerts) Add(e Event) {
 		}
 		a.seen[e.SID] = s.stage
 		// Only values made here go into the text; a path could carry chat markup.
-		m := message{fmt.Sprintf("botnip: %s (session %s) %s: %s", e.IP, e.SID, s.what, e.Route), e}
-		select {
-		case a.queue <- m:
-		default:
-			slog.Warn("botnip: alert dropped, the webhook is too slow", "session", e.SID)
-		}
+		a.send(message{fmt.Sprintf("botnip: %s (session %s) %s: %s", e.IP, e.SID, s.what, e.Route), e})
 		return
+	}
+}
+
+func (a *Alerts) send(m message) {
+	select {
+	case a.queue <- m:
+	default:
+		slog.Warn("botnip: alert dropped, the webhook is too slow", "session", m.Event.SID)
 	}
 }
 

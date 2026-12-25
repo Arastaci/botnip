@@ -223,7 +223,7 @@ func (c *fallbackCache) compare(app http.Handler, r *http.Request, body []byte, 
 	defer c.mu.Unlock()
 	for ask := c.at.IsZero() || time.Since(c.at) >= time.Minute; ; ask = true {
 		if ask {
-			unknown := get(app, r, randomPath())
+			unknown := get(app, r, randomPath(0))
 			if failing(unknown.status) {
 				return undecided
 			}
@@ -231,14 +231,27 @@ func (c *fallbackCache) compare(app http.Handler, r *http.Request, body []byte, 
 			c.ok, c.title, c.size = page != nil, title(page), len(page)
 			c.at = time.Now()
 		}
-		// 2%, plus room for small pages that repeat the requested path.
-		if c.ok && title(body) == c.title && max(len(body)-c.size, c.size-len(body)) <= c.size/50+64 {
+		if c.ok && title(body) == c.title && near(len(body), c.size) {
 			return pageMatches
 		}
 		if ask || !sure {
 			return pageDiffers
 		}
 	}
+}
+
+// near reports whether a page of size bytes may be one of size of: 2% off, plus room
+// for small pages that repeat the requested path.
+func near(size, of int) bool { return max(size-of, of-size) <= of/50+64 }
+
+// alike reports whether two answers are the same: one status, and no page or the same
+// page.
+func alike(a, b *recorder) bool {
+	pa, pb := a.page(), b.page()
+	if a.status != b.status || (pa == nil) != (pb == nil) {
+		return false
+	}
+	return pa == nil || title(pa) == title(pb) && near(len(pa), len(pb))
 }
 
 // trimPage skips the white space and byte order mark that may precede a page.

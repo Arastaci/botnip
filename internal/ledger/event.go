@@ -3,8 +3,9 @@ package ledger
 
 import "time"
 
-// Event is one line of the log: one bait response, or one minted token tried
-// elsewhere on the site. Request bodies, cookies and Authorization are never kept.
+// Event is one line of the log: one bait response, one minted token tried elsewhere
+// on the site, or the request that turned the API off. Request bodies, cookies and
+// Authorization are never kept.
 type Event struct {
 	Time   time.Time `json:"t"` // end of the answer
 	SID    string    `json:"sid"`
@@ -20,3 +21,7 @@ type Event struct {
 	Bytes  int       `json:"bytes"`
 	Held   int       `json:"held_ms,omitempty"` // how long the answer was delayed on purpose
 }
+
+// RouteCollision is the Route of the event that turned the API off: the application
+// answered below the mount, with Status. It is no bait response.
+const RouteCollision = "collision"

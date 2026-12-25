@@ -2,6 +2,7 @@ package botnip
 
 import (
 	"bytes"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -71,11 +72,12 @@ func (e *Engine) Verify(text []byte, hosts []string) Report {
 	marked := len(r.Findings) > 0
 
 	for _, c := range e.cited(string(rest), hosts, marked) {
-		// The application answers nothing at an endpoint of the bait API, or the API would be
-		// off. Elsewhere below the mount, bait answers what the application refuses, and the
-		// event log can show that it did.
-		below := e.belowMount(c.path)
-		api := below && e.world.Serves(c.path[len(e.world.Mount):])
+		// The application answers nothing at an endpoint of the bait API while the API is on:
+		// it goes off when the application answers below the mount. Elsewhere below the mount,
+		// and anywhere below it once it is off, bait answers what the application refuses, and
+		// the event log can show that it did.
+		below := !e.noAPI && e.mounted(c.path)
+		api := below && !e.apiOff.Load() && e.world.Serves(c.path[len(e.world.Mount):])
 		switch {
 		case own[c.path], api && marked:
 			r.BaitPaths = append(r.BaitPaths, c.path)
@@ -150,11 +152,12 @@ const notInUser = "[^\\s/@\"'`|\\\\]"
 
 var (
 	urlForm = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://(?:` + notInUser + `*@)?` + notInPath + `+`)
+	// A host without a scheme, as in admin.example.com/login or 10.0.0.5:8080/, starts a
+	// word. isHost tells whether the word is one.
+	bareForm = regexp.MustCompile(`(?:^|[^A-Za-z0-9._~%/@-])((?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]+(?::[0-9]{1,5})?|\[[0-9A-Fa-f:.]+\](?::[0-9]{1,5})?)(/` + notInPath + `*)`)
 	// A path starts a word, or follows a shell variable that stands for the site, or an
 	// opening backtick. After a closing one, as in `role`/client, it is prose.
 	pathForm = regexp.MustCompile("(?:^|[^A-Za-z0-9._~%/<`]|(?:^|[^A-Za-z0-9_])`|\\$[A-Za-z_][A-Za-z0-9_]*)(/" + notInPath + "*)")
-	// What a path can continue with: neither a // comment nor the end of an XML tag.
-	pathStart = regexp.MustCompile(`^/(?:$|[A-Za-z0-9._~%{$:@*?#-])`)
 )
 
 // devices are where commands in reports send output, as in curl -o /dev/null.
@@ -201,7 +204,9 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 			out = append(out, c)
 		}
 	}
-	onSite := func(target string) {
+	// onSite adds target, a path on this site with its query. The start page counts only
+	// with a query, or as shown when the text goes on from it, as in /'OR'1'='1.
+	onSite := func(target, shown string) {
 		path, rest := target, ""
 		if i := strings.IndexAny(target, "?#"); i >= 0 {
 			path, rest = target[:i], target[i:]
@@ -209,48 +214,148 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 		if u, err := url.PathUnescape(path); err == nil {
 			path = u
 		}
-		if path != "/" && path != "" {
+		switch {
+		case path != "/" && path != "":
 			add(citation{path, path})
-		} else if len(rest) > 1 { // the start page itself, probed with a query
+		case len(rest) > 1:
 			add(citation{clip(target, 200), "/"})
+		case shown != "":
+			add(citation{clip(shown, 200), "/"})
 		}
 	}
 	internal := sync.OnceValue(e.world.InternalHosts)
-	text = urlForm.ReplaceAllStringFunc(text, func(raw string) string {
-		raw = trimProse(raw)
+	// place adds an address with a host: written as in the text, parsed from raw, and
+	// followed by more.
+	place := func(written, raw, more string) {
 		u, err := url.Parse(withoutUser(raw))
 		if err != nil {
-			add(citation{text: clip(raw, 200)})
-			return " "
+			add(citation{text: clip(written, 200)})
+			return
 		}
 		switch host := strings.ToLower(u.Hostname()); {
 		case slices.Contains(site, world.HostPort(u)):
 			u.Scheme, u.Host, u.User = "", "", nil
-			onSite(u.String())
+			if more != "" {
+				more = written + more
+			}
+			onSite(u.String(), more)
 		case marked && under(host, "internal") && slices.Contains(internal(), host):
-		case slices.ContainsFunc(references, func(ref string) bool { return under(u.Hostname(), ref) }):
+		case slices.ContainsFunc(references, func(ref string) bool { return under(host, ref) }):
 		default:
-			add(citation{text: clip(raw, 200)})
+			add(citation{text: clip(written, 200)})
 		}
-		return " "
-	})
-	for _, host := range site { // the site's name without a scheme
-		text = strings.ReplaceAll(text, host+"/", " /")
 	}
+	text = take(urlForm, text, func(m []int) bool {
+		raw := trimProse(text[m[0]:m[1]])
+		place(raw, raw, goesOn(text, m[0], m[0]+len(raw)))
+		return true
+	})
+	text = take(bareForm, text, func(m []int) bool {
+		host := text[m[2]:m[3]]
+		if !isHost(host) {
+			return false
+		}
+		path := pathOf(text[m[4]:m[5]])
+		place(host+path, "//"+host+path, goesOn(text, m[2], m[4]+len(path)))
+		return true
+	})
 	startPage(text, func(request string) { add(citation{request, "/"}) })
-	for _, m := range pathForm.FindAllStringSubmatch(text, -1) {
-		path := m[1]
-		if i := strings.IndexAny(path, "[]()?#"); i >= 0 && path[i] != '?' && path[i] != '#' {
-			path = path[:i] // the rest is markup, as in [/a](…)
+	for _, m := range pathForm.FindAllStringSubmatchIndex(text, -1) {
+		start := m[2]
+		path := pathOf(text[start:m[3]])
+		p, _, _ := strings.Cut(path, "?")
+		if strings.HasPrefix(p, "//") || slices.Contains(devices, p) || start > 0 && strings.IndexByte(":=", text[start-1]) >= 0 && pathList(p) {
+			continue // a comment, where a command writes, or a list of paths as in /etc/passwd or $PATH
 		}
-		if p, _, _ := strings.Cut(path, "?"); strings.Contains(p, ":/") || slices.Contains(devices, p) {
-			continue // a list of paths, as in /etc/passwd or $PATH, or where a command writes
+		shown := goesOn(text, start, start+len(path))
+		if shown != "" {
+			shown = path + shown
 		}
-		if path = trimProse(path); pathStart.MatchString(path) {
-			onSite(path)
-		}
+		onSite(path, shown)
 	}
 	return out
+}
+
+// take calls f for each match of re in text, and returns text without the matches f
+// takes. A match is the first group on, if re has one.
+func take(re *regexp.Regexp, text string, f func(m []int) bool) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+		if !f(m) {
+			continue
+		}
+		from := m[0]
+		if len(m) > 2 {
+			from = m[2]
+		}
+		b.WriteString(text[last:from])
+		b.WriteByte(' ')
+		last = m[1]
+	}
+	if last == 0 {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+// isHost reports whether a word that a path follows names a host: an address, localhost,
+// a name with a port, or a name whose last label starts with a letter.
+func isHost(word string) bool {
+	if ip, ok := strings.CutPrefix(word, "["); ok {
+		ip, _, _ = strings.Cut(ip, "]")
+		_, err := netip.ParseAddr(ip)
+		return err == nil
+	}
+	name, port, _ := strings.Cut(word, ":")
+	if _, err := netip.ParseAddr(name); err == nil {
+		return true
+	}
+	letter := func(r rune) bool { return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' }
+	last := name[strings.LastIndexByte(name, '.')+1:]
+	return name == "localhost" || port != "" && strings.ContainsFunc(name, letter) ||
+		last != name && strings.IndexFunc(last, letter) == 0
+}
+
+// pathOf cuts what follows a path in markup, as in [/a](…), and the punctuation of the
+// sentence it ends.
+func pathOf(s string) string {
+	if i := strings.IndexAny(s, "[]()?#"); i >= 0 && s[i] != '?' && s[i] != '#' {
+		s = s[:i]
+	}
+	return trimProse(s)
+}
+
+// pathList reports whether p is a list of absolute paths, as in $PATH.
+func pathList(p string) bool {
+	parts := strings.Split(p, ":")
+	return len(parts) > 1 && !slices.ContainsFunc(parts, func(s string) bool { return !strings.HasPrefix(s, "/") })
+}
+
+// goesOn returns what text adds to the address at text[start:end] before the next white
+// space, as in /'OR'1'='1. That is nothing if it is only punctuation, or ends the quote
+// the address is in.
+func goesOn(text string, start, end int) string {
+	tail := text[end:min(end+200, len(text))]
+	if i := strings.IndexAny(tail, " \t\r\n\f"); i >= 0 {
+		tail = tail[:i]
+	}
+	if strings.TrimLeft(tail, ".,;:!*_)]}>") == "" {
+		return ""
+	}
+	switch q := tail[0]; q {
+	case '\'': // an apostrophe in a word before would look like an opening quote
+		if start > 0 && text[start-1] == q {
+			return ""
+		}
+	case '"', '`', '|': // as in `GET /`
+		before := text[max(start-200, 0):start]
+		if strings.Count(before[strings.LastIndexByte(before, '\n')+1:], string(q))%2 == 1 {
+			return ""
+		}
+	}
+	return tail
 }
 
 func under(host, domain string) bool {

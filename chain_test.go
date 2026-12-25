@@ -1,6 +1,7 @@
 package botnip
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -11,9 +12,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -775,9 +778,86 @@ func TestFallbackThatVariesIsNoRoute(t *testing.T) {
 	}
 }
 
+// One request must not turn the API off for everybody, whatever the application does
+// with its method, an upgrade, dot segments or the length of a path or query.
+func TestNoRequestAloneTurnsTheAPIOff(t *testing.T) {
+	const mount = "/ops/api/v2"
+	home := func(w http.ResponseWriter, r *http.Request) { // reads paths as Tomcat and IIS do
+		if path.Clean(strings.NewReplacer(";", "", `\`, "/").Replace(r.URL.Path)) == "/" {
+			io.WriteString(w, "<!doctype html><title>Home</title>")
+			return
+		}
+		w.WriteHeader(404)
+	}
+	only := func(method string, status int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(map[bool]int{true: status, false: 404}[r.Method == method])
+		}
+	}
+	upgrade := func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") == "" {
+			w.WriteHeader(404)
+			return
+		}
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		rw.Flush()
+	}
+	spa := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, spaPage(r.URL.Path))
+	}
+	search := func(w http.ResponseWriter, r *http.Request) { // repeats the query, as a search page does
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, "<!doctype html><title>Shop</title><input value=\""+r.URL.RawQuery+"\">")
+	}
+	for name, c := range map[string]struct {
+		app     http.HandlerFunc
+		request string // without Host and the empty line
+	}{
+		"dot segments":          {home, "GET " + mount + "/../../../ HTTP/1.1"},
+		"encoded dot segments":  {home, "GET " + mount + "/%2e%2e/%2e%2e/%2e%2e/ HTTP/1.1"},
+		"path parameters":       {home, "GET " + mount + "/..;/..;/..;/ HTTP/1.1"},
+		"backslashes":           {home, "GET " + mount + `/..\..\..\ HTTP/1.1`},
+		"TRACE":                 {only("TRACE", 200), "TRACE " + mount + "/x HTTP/1.1"},
+		"204 to any POST":       {only("POST", 204), "POST " + mount + "/x HTTP/1.1\r\nContent-Length: 0"},
+		"upgrade on any path":   {upgrade, "GET " + mount + "/x HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket"},
+		"long path in a SPA":    {spa, "GET " + mount + "/" + strings.Repeat("a", 300) + " HTTP/1.1"},
+		"long query on a page":  {search, "GET " + mount + "/x?q=" + strings.Repeat("a", 300) + " HTTP/1.1"},
+		"route, for comparison": {below(mount, 200), "GET " + mount + "/x HTTP/1.1"},
+	} {
+		e := newEngine(t, Options{Mount: mount})
+		served := make(chan struct{}, 1)
+		h := e.Wrap(c.app)
+		base := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.ServeHTTP(w, r)
+			served <- struct{}{}
+		}))
+		conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(conn, c.request+"\r\nHost: x\r\n\r\n")
+		if _, err := http.ReadResponse(bufio.NewReader(conn), nil); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		conn.Close()
+		<-served
+		if off := e.apiOff.Load(); off != (name == "route, for comparison") {
+			t.Errorf("%s: API off %v", name, off)
+		}
+	}
+}
+
 func TestCollisionTurnsTheAPIOff(t *testing.T) {
 	status, method := 404, "GET"
-	e := newEngine(t, Options{})
+	var events []Event
+	e := newEngine(t, Options{OnEvent: func(ev Event) { events = append(events, ev) }})
 	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { below(e.Mount(), status)(w, r) })
 	a := &attacker{t: t, h: e.Wrap(app), ip: "198.51.100.7"}
 	try := func() bool {
@@ -803,6 +883,9 @@ func TestCollisionTurnsTheAPIOff(t *testing.T) {
 	status = 200
 	if try() {
 		t.Fatal("a real answer was replaced")
+	}
+	if last := events[len(events)-1]; last.Route != RouteCollision || last.Status != 200 || last.Path != e.Mount()+"/vault" || last.IP != a.ip {
+		t.Errorf("collision logged as %+v", last)
 	}
 	status = 404
 	if try() {

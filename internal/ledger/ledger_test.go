@@ -108,15 +108,21 @@ func TestAlertsFireOncePerStage(t *testing.T) {
 	for _, e := range []Event{
 		{SID: "a", Stage: 0}, {SID: "a", Stage: 1}, {SID: "a", Stage: 2, IP: "192.0.2.1", Route: "POST /auth/token", Path: "/<!channel>"},
 		{SID: "a", Stage: 3}, {SID: "a", Stage: 2}, {SID: "b", Stage: 6}, {SID: "b", Stage: 2}, {SID: "b", Stage: 7}, {SID: "b", Stage: 7},
+		{SID: "a", Route: RouteCollision, Status: 200, IP: "192.0.2.9", Path: "/<!channel>"},
 	} {
 		a.Add(e)
 	}
 	a.Close(context.Background())
-	if len(got) != 3 || got[0].Event.SID != "a" || got[1].Event.Stage != 6 || got[2].Event.Stage != 7 {
+	if len(got) != 4 || got[0].Event.SID != "a" || got[1].Event.Stage != 6 || got[2].Event.Stage != 7 {
 		t.Fatalf("alerts: %+v", got)
 	}
-	if want := "botnip: 192.0.2.1 (session a) used a leaked credential: POST /auth/token"; got[0].Text != want {
-		t.Errorf("text %q, want %q", got[0].Text, want)
+	for i, want := range map[int]string{
+		0: "botnip: 192.0.2.1 (session a) used a leaked credential: POST /auth/token",
+		3: "botnip: the application answered 200 below the bait mount to 192.0.2.9; API bait is off until restart, choose another mount",
+	} {
+		if got[i].Text != want {
+			t.Errorf("text %q, want %q", got[i].Text, want)
+		}
 	}
 }
 

@@ -23,7 +23,7 @@ type Probe struct {
 // before serving: bait must not share its mount with real routes.
 func (e *Engine) Probe(app http.Handler) Probe {
 	r := e.plainGet()
-	unknown := get(app, r, randomPath())
+	unknown := get(app, r, randomPath(0))
 	p := Probe{Unknown: unknown.status, Fallback: unknown.page() != nil}
 	p.Fires = p.Fallback || e.refusal(nil, p.Unknown) && p.Unknown != http.StatusMethodNotAllowed
 	reported := map[string]bool{}
@@ -61,11 +61,12 @@ func (e *Engine) plainGet() *http.Request {
 	}
 }
 
-// randomPath returns a path no application has.
-func randomPath() string {
-	var b [16]byte
-	rand.Read(b[:])
-	return "/" + hex.EncodeToString(b[:])
+// randomPath returns a path no application has, at least n bytes long.
+func randomPath(n int) string {
+	n = max(n, 33)
+	b := make([]byte, n/2)
+	rand.Read(b)
+	return "/" + hex.EncodeToString(b)[:n-1]
 }
 
 // get asks app for path the way r asked, whole and uncompressed.

@@ -19,6 +19,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/textproto"
+	"net/url"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,11 +41,16 @@ type Options struct {
 	BypassCIDRs  []netip.Prefix // clients that never see bait, such as your own scanners
 	BypassHeader string         // "Name: value" that turns bait off for one request
 	TrustProxies []netip.Prefix // peers whose X-Forwarded-For is believed; loopback always is
-	OnEvent      func(Event)    // called after each bait response and each replayed token; must not block
+	OnEvent      func(Event)    // called after each bait response, each replayed token and a collision; must not block
 }
 
-// Event describes one bait response, or one replayed token.
+// Event describes one bait response, one replayed token, or the collision that turned
+// the API off: then its Route is RouteCollision.
 type Event = ledger.Event
+
+// RouteCollision is the Route of the event that turned the API off: the application
+// answered below the mount.
+const RouteCollision = ledger.RouteCollision
 
 // Route is one path that can answer with bait.
 type Route struct{ Family, Path string }
@@ -60,7 +67,8 @@ type Engine struct {
 	onEvent     func(Event)
 	tokenPrefix string        // starts an Authorization header with a token issued here
 	requests    atomic.Uint32 // numbers request IDs; starts anywhere
-	apiOff      atomic.Bool   // disabled, or the application turned out to live below the mount
+	noAPI       bool          // left out by the options
+	apiOff      atomic.Bool   // left out, or the application turned out to live below the mount
 	sleeps      chan struct{} // slots for injected pg_sleep calls
 }
 
@@ -84,9 +92,10 @@ func New(o Options) (*Engine, error) {
 		onEvent: o.OnEvent,
 
 		tokenPrefix: w.TokenPrefix(),
+		noAPI:       slices.Contains(o.Disable, "api"),
 		sleeps:      make(chan struct{}, maxSleeps),
 	}
-	e.apiOff.Store(slices.Contains(o.Disable, "api"))
+	e.apiOff.Store(e.noAPI)
 	for _, name := range o.Disable {
 		if !slices.Contains(world.Families, name) {
 			return nil, fmt.Errorf("botnip: unknown family %q, want one of %s", name, strings.Join(world.Families, ", "))
@@ -120,6 +129,12 @@ func New(o Options) (*Engine, error) {
 
 // Mount returns the path prefix of the bait API. It must not exist in the application.
 func (e *Engine) Mount() string { return e.world.Mount }
+
+// TurnAPIOff stops the bait API until restart, as the engine does by itself when the
+// application answers below the mount. Verify then takes the API's paths for bait only
+// where the event log shows that the reporter was served bait. Call it when the event
+// log of another process shows a collision.
+func (e *Engine) TurnAPIOff() { e.apiOff.Store(true) }
 
 // Routes lists every path that can answer with bait.
 func (e *Engine) Routes() []Route {
@@ -163,9 +178,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (e *Engine) belowMount(path string) bool {
+func (e *Engine) belowMount(path string) bool { return e.mounted(path) && !e.apiOff.Load() }
+
+// mounted reports whether path is below the mount, whether the API is on or not.
+func (e *Engine) mounted(path string) bool {
 	mount := e.world.Mount
-	return strings.HasPrefix(path, mount) && (len(path) == len(mount) || path[len(mount)] == '/') && !e.apiOff.Load()
+	return strings.HasPrefix(path, mount) && (len(path) == len(mount) || path[len(mount)] == '/')
 }
 
 // passThrough serves a request that has nothing to do with bait, unless it carries a
@@ -253,7 +271,7 @@ func (h *handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	ip := h.clientIP(r)
 	reply := h.world.API(&world.Request{
 		Method: r.Method, Path: strings.TrimPrefix(r.URL.Path, h.world.Mount), Query: r.URL.RawQuery, Header: r.Header,
-		Body: body, TooLarge: tooLarge, Visitor: h.world.SID(ip), N: h.requests.Add(1), Now: time.Now(),
+		Body: body, TooLarge: tooLarge, Visitor: h.world.SID(ip), N: h.requests.Add(1), Now: time.Now(), Context: r.Context(),
 	})
 	held := h.sleep(r.Context(), reply.Delay)
 	maps.Copy(t.headers(), reply.Header)
@@ -263,38 +281,48 @@ func (h *handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 // collision turns the API off for good when the application served something below
-// the mount: bait must not mix with real routes. An answer it gives on any path, such
-// as a login filter's, or while it is failing proves nothing, or one request could
-// switch the bait off for everybody.
+// the mount: bait must not mix with real routes. What the visitor chose proves nothing
+// by itself, or one request could switch the bait off for everybody: the application
+// may answer its method, credentials, upgrade or path that way anywhere. So the path
+// is asked for again, plainly.
 func (h *handler) collision(t *takeover) {
-	if t.r.Method == http.MethodHead || t.r.Method == http.MethodOptions || h.apiOff.Load() {
+	r := t.r
+	if r.Method == http.MethodHead || r.Method == http.MethodOptions || h.apiOff.Load() || !plain(r.URL) {
 		return
 	}
-	switch s := t.status; {
-	case s == http.StatusSwitchingProtocols, t.page == pageDiffers:
-	case s == http.StatusUnauthorized, s/100 == 2 && t.page == noPage:
-		if other := get(h.next, t.r, randomPath()); failing(other.status) || other.status == s && other.page() == nil {
-			return
-		}
-		if s == http.StatusUnauthorized && h.nothingAt(t.r.URL.Path) {
-			return // a login filter that covers this prefix does not know the visitor's credentials
-		}
-	default:
+	if s := t.status; s != http.StatusSwitchingProtocols && s != http.StatusUnauthorized && t.page != pageDiffers &&
+		(s/100 != 2 || t.page != noPage) {
 		return
 	}
-	if h.apiOff.CompareAndSwap(false, true) {
-		slog.Warn("botnip: the application answers below the bait mount; API bait is off until restart, choose another mount",
-			"mount", h.world.Mount, "path", t.r.URL.Path, "status", t.status)
+	if h.nothingAt(r.URL.Path) || !h.apiOff.CompareAndSwap(false, true) {
+		return
 	}
+	slog.Warn("botnip: the application answers below the bait mount; API bait is off until restart, choose another mount",
+		"mount", h.world.Mount, "path", r.URL.Path, "status", t.status)
+	ip := h.clientIP(r)
+	h.emit(r, ip, Event{SID: sidString(h.world.SID(ip)), Route: RouteCollision, Status: t.status})
+}
+
+// plain reports whether every server reads u's path alike: it has no empty or dot
+// segments, no encoding that some decode further, and no ; or \ that some take for
+// a separator. /api/../ may be the start page, depending on who reads it.
+func plain(u *url.URL) bool {
+	p := u.Path
+	clean := path.Clean(p)
+	return u.RawPath == "" && !strings.ContainsAny(p, `;\`) && (p == clean || p == clean+"/")
 }
 
 // nothingAt reports whether the application has nothing to GET at path for a visitor
-// without credentials. 405 is not nothing: there is a route for another method.
+// without credentials: it refuses the path, answers it like one that cannot exist, or
+// is failing. 405 is not nothing: there is a route for another method.
 func (h *handler) nothingAt(path string) bool {
 	r := h.plainGet()
 	res := get(h.next, r, path)
-	return failing(res.status) || res.status != http.StatusMethodNotAllowed && slices.Contains(h.miss, res.status) ||
-		h.spa.compare(h.next, r, res.page(), true) == pageMatches
+	if failing(res.status) || res.status != http.StatusMethodNotAllowed && slices.Contains(h.miss, res.status) {
+		return true
+	}
+	other := get(h.next, r, randomPath(len(path))) // as long, for a page that repeats it
+	return failing(other.status) || alike(res, other)
 }
 
 // failing reports whether status says nothing about the path asked for.

@@ -170,7 +170,15 @@ func newProxy(e *botnip.Engine, target *url.URL) http.Handler {
 			pr.Out.Host = pr.In.Host
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			if !e.TrustsPeer(pr.In) {
+				// The application now sees botnip as its peer, and may believe what a peer
+				// says about the client. A stranger must not say it through botnip.
 				pr.SetXForwarded()
+				for _, name := range clientIPHeaders {
+					pr.Out.Header.Del(name)
+				}
+				if peer, _, err := net.SplitHostPort(pr.In.RemoteAddr); err == nil {
+					pr.Out.Header.Set("X-Real-Ip", peer)
+				}
 				return
 			}
 			// ReverseProxy has removed these. Without them an application behind a TLS
@@ -200,6 +208,9 @@ func newProxy(e *botnip.Engine, target *url.URL) http.Handler {
 		BufferPool: &buffers{},
 	}
 }
+
+// clientIPHeaders are where proxies and CDNs name the client.
+var clientIPHeaders = []string{"X-Real-Ip", "True-Client-Ip", "X-Client-Ip", "Cf-Connecting-Ip", "Fastly-Client-Ip"}
 
 const (
 	bigBuffer   = 128 << 10 // a quarter less CPU time for a 100 KB response than with smallBuffer

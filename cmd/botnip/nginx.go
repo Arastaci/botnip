@@ -46,6 +46,7 @@ func nginx(args []string) (int, error) {
 	var d deployment
 	d.flags(fs)
 	upstream := fs.String("upstream", "", "`URL` of the application, to check that it does not use the bait API's prefix")
+	publicURL := fs.String("public-url", "", "address visitors use, which -upstream is asked under")
 	sidecar := fs.String("sidecar", "127.0.0.1:8099", `address "botnip run" listens on`)
 	fs.Parse(args)
 	if _, _, err := net.SplitHostPort(*sidecar); err != nil {
@@ -55,7 +56,12 @@ func nginx(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	o.PublicURL = "http://localhost" // no bait is rendered here, so any valid address will do
+	switch o.PublicURL = *publicURL; {
+	case *upstream != "" && *publicURL == "":
+		return 2, errors.New("-upstream needs -public-url, the name the application answers to")
+	case *publicURL == "":
+		o.PublicURL = "http://localhost" // no bait is rendered here, so any valid address will do
+	}
 	engine, err := botnip.New(o)
 	if err != nil {
 		return 2, err

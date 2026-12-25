@@ -11,8 +11,10 @@ import (
 // otherwise fill the memory or keep a processor busy.
 const maxBuilt = 16 << 20
 
+// spend accounts for work, and stops the query when it has done too much or nobody
+// waits for it any more.
 func (p *parser) spend(n int) {
-	if p.built += n; p.built > maxBuilt {
+	if p.built += n; p.built > maxBuilt || p.ctx.Err() != nil {
 		panic(errTimeout)
 	}
 }

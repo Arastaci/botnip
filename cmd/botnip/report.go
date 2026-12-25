@@ -62,17 +62,24 @@ func verify(args []string) (int, error) {
 			cited[f.SID] = true
 		}
 		served := map[string]bool{} // what they were given as bait
+		collided := false
 		err := ledger.Read(*events, func(e botnip.Event) {
-			if !cited[e.SID] {
-				return
-			}
-			sessions.Add(e)
-			if path, _, _ := strings.Cut(e.Path, "?"); e.Status != 0 { // 0 is a token tried elsewhere
-				served[path], served[e.Route] = true, true
+			switch {
+			case e.Route == botnip.RouteCollision:
+				collided = true
+			case cited[e.SID]:
+				sessions.Add(e)
+				if path, _, _ := strings.Cut(e.Path, "?"); e.Status != 0 { // 0 is a token tried elsewhere
+					served[path], served[e.Route] = true, true
+				}
 			}
 		})
 		if err != nil {
 			return 2, err
+		}
+		if collided { // the application answered below the mount, so the API's paths may be real
+			engine.TurnAPIOff()
+			r = engine.Verify(text, split(*hosts))
 		}
 		r = r.Confirm(func(path string) bool { return served[path] })
 	}
@@ -150,7 +157,15 @@ func stats(args []string) (int, error) {
 		return 2, fmt.Errorf("base must be from 0 to %d", ledger.MaxContext)
 	}
 	var sessions ledger.Sessions
-	if err := ledger.Read(*events, sessions.Add); err != nil {
+	var off *botnip.Event // the last collision
+	err := ledger.Read(*events, func(e botnip.Event) {
+		if e.Route == botnip.RouteCollision {
+			off = &e
+			return
+		}
+		sessions.Add(e)
+	})
+	if err != nil {
 		return 2, err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
@@ -159,7 +174,12 @@ func stats(args []string) (int, error) {
 		fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%d\t%.0fk\t%d\t%s\t%s\n", s.SID, stamp(s.First), s.Requests, s.Turns, s.Stage,
 			ledger.Estimate(float64(s.Turns), *base)/1000, s.LongWaits, strings.Join(s.IPs, ","), client(s.UA))
 	}
-	return 0, w.Flush()
+	if err := w.Flush(); err != nil || off == nil {
+		return 0, err
+	}
+	_, err = fmt.Printf("\nAPI bait went off at %s: the application answered %s %s with %d. Choose another -mount.\n",
+		stamp(off.Time), printable(off.Method), printable(off.Path), off.Status)
+	return 0, err
 }
 
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05Z") }

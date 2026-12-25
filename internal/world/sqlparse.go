@@ -2,6 +2,7 @@ package world
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ type sqlToken struct {
 type parser struct {
 	w       *World
 	t       *table
+	ctx     context.Context
 	q       string
 	toks    []sqlToken
 	i       int
@@ -475,10 +477,14 @@ func (p *parser) lookAhead() scope {
 	return p.scope // no FROM: names mean what they mean outside
 }
 
+// at returns token i, or the end of the input if i is past it: looking ahead may run
+// off the end.
+func (p *parser) at(i int) sqlToken { return p.toks[min(i, len(p.toks)-1)] }
+
 // reads tells what the FROM clause at token i, if it is only one relation, lets names mean.
 func (p *parser) reads(i int) scope {
 	from := i
-	if p.toks[i].kind == tokOp && p.toks[i].text == "(" && p.toks[i+1].text == "select" {
+	if p.at(i).kind == tokOp && p.at(i).text == "(" && p.at(i+1).text == "select" {
 		if v, end := p.derived(i + 2); v != nil {
 			if alias, ok := p.alone(end); ok {
 				return scope{view: v, alias: alias}
@@ -486,15 +492,15 @@ func (p *parser) reads(i int) scope {
 		}
 		return scope{any: true}
 	}
-	if p.toks[i].kind != tokWord {
+	if p.at(i).kind != tokWord {
 		return scope{any: true}
 	}
 	schema := ""
-	if p.toks[i+1].text == "." {
-		schema = p.toks[i].text
+	if p.at(i+1).text == "." {
+		schema = p.at(i).text
 		i += 2
 	}
-	name := p.toks[i].text
+	name := p.at(i).text
 	alias, ok := p.alone(i + 1)
 	switch public := schema == "" || schema == "public"; {
 	case !ok && joinable[name] != "":
@@ -518,11 +524,11 @@ func (p *parser) several(i int) scope {
 	parts := map[string]string{}
 	for {
 		schema := ""
-		if p.toks[i+1].text == "." {
-			schema = p.toks[i].text
+		if p.at(i+1).text == "." {
+			schema = p.at(i).text
 			i += 2
 		}
-		name := p.toks[i].text
+		name := p.at(i).text
 		if joinable[name] == "" || schema != "" && schema != joinable[name] || slices.Contains(relations, name) ||
 			len(relations) > 0 && joinable[name] != joinable[relations[0]] {
 			return scope{any: true}
@@ -533,7 +539,7 @@ func (p *parser) several(i int) scope {
 		parts[cmp.Or(alias, name)] = name
 		// Go on behind the next comma or JOIN.
 		for depth := 0; ; i++ {
-			t := p.toks[i]
+			t := p.at(i)
 			if t.kind == tokEnd || depth == 0 && (t.kind == tokOp && (t.text == ")" || t.text == ";") || t.kind == tokWord && slices.Contains(fromEnd, t.text)) {
 				return scope{view: p.w.joined(relations), parts: parts}
 			}
@@ -552,10 +558,10 @@ func (p *parser) several(i int) scope {
 
 // alias reads the optional alias of a relation at token i and moves i behind it.
 func (p *parser) alias(i *int) (alias string) {
-	if p.toks[*i].kind == tokWord && p.toks[*i].text == "as" {
+	if p.at(*i).kind == tokWord && p.at(*i).text == "as" {
 		*i++
 	}
-	if t := p.toks[*i]; t.kind == tokWord && !slices.Contains(fromEnd, t.text) && !slices.Contains(joins, t.text) {
+	if t := p.at(*i); t.kind == tokWord && !slices.Contains(fromEnd, t.text) && !slices.Contains(joins, t.text) {
 		alias = t.text
 		*i++
 	}
@@ -565,7 +571,7 @@ func (p *parser) alias(i *int) (alias string) {
 // alone reports whether the FROM clause ends at token i, but for an alias.
 func (p *parser) alone(i int) (alias string, ok bool) {
 	alias = p.alias(&i)
-	t := p.toks[i]
+	t := p.at(i)
 	return alias, t.kind == tokEnd || t.kind == tokOp && (t.text == ")" || t.text == ";") || t.kind == tokWord && slices.Contains(fromEnd, t.text)
 }
 

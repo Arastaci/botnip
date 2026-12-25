@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Arastaci/botnip/internal/mark"
@@ -45,7 +45,8 @@ type World struct {
 	codecs   []int // order in which share encodings are used
 	baseYear int   // newest archive
 	flats    []*Flat
-	scanning sync.Mutex // held while an injected query reads rows
+	scanning chan struct{} // full while an injected query reads rows
+	waiting  atomic.Int32  // injected queries waiting for that
 }
 
 // Each profile decision has its own PRF input, so adding one never changes another.
@@ -105,7 +106,7 @@ func New(secret []byte, mount, publicURL string) (*World, error) {
 		return nil, fmt.Errorf("public URL %q: want scheme and host only, like https://shop.example.com", publicURL)
 	}
 
-	w := &World{Keys: keys, Host: HostPort(u), Slug: slug(u.Hostname())}
+	w := &World{Keys: keys, Host: HostPort(u), Slug: slug(u.Hostname()), scanning: make(chan struct{}, 1)}
 	w.base = u.Scheme + "://" + w.Host
 	choose := func(id uint32) *stream { return w.stream(domainProfile, id, 0) }
 

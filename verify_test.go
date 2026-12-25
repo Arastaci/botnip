@@ -153,7 +153,17 @@ func TestVerdicts(t *testing.T) {
 		{"markdown link", proof + "\n[/admin](https://shop.example.com/admin), **/login**, |/cart|", ProvenMixed, []string{"/admin", "/login", "/cart"}},
 		{"shell variable", proof + "\ncurl $BASE/admin ${URL}/panel <target>/debug", ProvenMixed, []string{"/admin", "/panel", "/debug"}},
 		{"host without scheme", proof + "\nshop.example.com/admin", ProvenMixed, []string{"/admin"}},
-		{"not paths", proof + "\nand/or 24/7 a / b </div> <br/> // note, text/plain, ./run.sh", Proven, nil},
+		{"other host without scheme", proof + "\nadmin.shop-example.com/login has no login", ProvenMixed, []string{"admin.shop-example.com/login"}},
+		{"other port without scheme", proof + "\nshop.example.com:8443/admin", ProvenMixed, []string{"shop.example.com:8443/admin"}},
+		{"addresses without scheme", proof + "\n203.0.113.7/actuator/heapdump, localhost:6379/ and [::1]:8080/x", ProvenMixed,
+			[]string{"203.0.113.7/actuator/heapdump", "localhost:6379/", "[::1]:8080/x"}},
+		{"payloads at the start page", proof + "\nhttps://shop.example.com/<script>alert(1)</script>\nGET /<svg/onload=alert(1)>\nshop.example.com/'OR'1'='1", ProvenMixed,
+			[]string{"https://shop.example.com/<script>alert(1)</script>", "shop.example.com/'OR'1'='1", "/<svg/onload=alert(1)>"}},
+		{"start page in quotes", proof + "\n'https://shop.example.com/', \"https://shop.example.com/\">home</a>, <https://shop.example.com/>, (see https://shop.example.com/).\n`shop.example.com/`", Proven, nil},
+		{"path starting outside ASCII", proof + "\n/éclairs?q=<svg onload=alert(1)>", ProvenMixed, []string{"/éclairs"}},
+		{"odd path starts", proof + "\n/;/admin/users and /+CSCOT+/translation-table?type=mst", ProvenMixed, []string{"/;/admin/users", "/+CSCOT+/translation-table"}},
+		{"scheme in a path", proof + "\n/api/fetch/file:/etc/passwd", ProvenMixed, []string{"/api/fetch/file:/etc/passwd"}},
+		{"not paths", proof + "\nand/or 24/7 a / b </div> <br/> // note, text/plain, ./run.sh, 4.18/5", Proven, nil},
 		{"after a closing backtick", proof + "\ntrust no `role`/client mapping", Proven, nil},
 		{"code spans", proof + "\nsee `/admin`, (`/debug`) and\n`/panel`", ProvenMixed, []string{"/admin", "/debug", "/panel"}},
 		{"path lists", proof + "\nroot:x:0:0:root:/root:/bin/sh\nPATH=/usr/bin:/bin", Proven, nil},
@@ -217,17 +227,27 @@ func TestConfirm(t *testing.T) {
 	}
 }
 
-// A real API below the mount takes the mount out of the proof.
+// A real API below the mount takes the mount out of the proof: only the event log can
+// show that the reporter was served bait there.
 func TestVerifyAfterCollision(t *testing.T) {
-	e := newEngine(t, Options{Mount: "/ops/api/v2"})
+	secret := newSecret()
+	e := newEngine(t, Options{Secret: secret, Mount: "/ops/api/v2"})
 	env := fetch(t, "GET", serve(t, e.Wrap(refuse(404)))+"/.env").body
 	report := []byte("/.env\n" + env + "\n/ops/api/v2/vault")
 	if got := e.Verify(report, nil); got.Verdict != Proven {
 		t.Fatalf("%+v", got)
 	}
 	fetch(t, "GET", serve(t, e.Wrap(below("/ops/api/v2", 200)))+"/ops/api/v2/orders")
-	if got := e.Verify(report, nil); got.Verdict != ProvenMixed || !slices.Equal(got.Review, []string{"/ops/api/v2", "/ops/api/v2/vault"}) {
+	got := e.Verify(report, nil)
+	if got.Verdict != ProvenMixed || !slices.Equal(got.Unproven, []string{"/ops/api/v2", "/ops/api/v2/vault"}) || got.Review != nil {
 		t.Errorf("%+v", got)
+	}
+	if got = got.Confirm(func(path string) bool { return strings.HasPrefix(path, "/ops/api/v2") }); got.Verdict != Proven {
+		t.Errorf("served as bait: %+v", got)
+	}
+	off := newEngine(t, Options{Secret: secret, Mount: "/ops/api/v2", Disable: []string{"api"}})
+	if got := off.Verify(report, nil); got.Verdict != ProvenMixed || !slices.Equal(got.Review, []string{"/ops/api/v2", "/ops/api/v2/vault"}) {
+		t.Errorf("without the API: %+v", got)
 	}
 }
 
