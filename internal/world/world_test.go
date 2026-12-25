@@ -241,8 +241,9 @@ func TestRecordsLookLikeCustomers(t *testing.T) {
 	names := map[string]int{}
 	prev := monthStart(now)
 	for i := range uint32(n) {
-		r := w.record(sid, i, now)
-		if r != w.record(sid, i, now) {
+		status := w.dealer(sid)(i)
+		r := w.record(sid, i, status, now)
+		if r != w.record(sid, i, status, now) {
 			t.Fatal("a record is not a pure function")
 		}
 		if !r.created.Before(prev) {
@@ -282,7 +283,7 @@ func TestRecordsLookLikeCustomers(t *testing.T) {
 			t.Errorf("%q appears %d times in %d rows", name, count, n)
 		}
 	}
-	oldest := w.record(sid, w.total(sid)-1, now).created
+	oldest := w.record(sid, w.total(sid)-1, 0, now).created
 	if want := monthStart(now).AddDate(-3, 0, 0); oldest.Before(want) || oldest.After(want.AddDate(0, 1, 0)) {
 		t.Errorf("oldest row is from %v", oldest)
 	}
@@ -290,31 +291,31 @@ func TestRecordsLookLikeCustomers(t *testing.T) {
 
 func TestCountsMatchListedRows(t *testing.T) {
 	w := newWorld(t, "https://x.test")
-	now := time.Now()
-	var sum uint32
+	table := w.table(5, time.Now())
+	sum := 0
 	for _, name := range statusNames {
-		var seen, from uint32
-		for {
-			rows, next := w.list(5, matchStatus(name), from, 40, now)
-			for _, r := range rows {
+		seen := 0
+		for from := uint32(0); ; {
+			page := table.filter(name, from, 40)
+			for _, r := range page.rows {
 				if r.status != name {
 					t.Fatalf("status %q listed under %q", r.status, name)
 				}
 			}
-			seen += uint32(len(rows))
-			if from = next; next == 0 {
+			seen += len(page.rows)
+			if from = page.next; !page.more {
+				if seen != page.total {
+					t.Errorf("%s: listed %d rows, total says %d", name, seen, page.total)
+				}
 				break
 			}
 		}
-		if want := w.count(5, matchStatus(name)); seen != want {
-			t.Errorf("%s: listed %d rows, count says %d", name, seen, want)
-		}
 		sum += seen
 	}
-	if sum != w.total(5) || w.count(5, matchAll) != w.total(5) {
-		t.Errorf("statuses add up to %d of %d", sum, w.total(5))
+	if all := table.all(matchAll, 0, 1).total; sum != all || uint32(all) != w.total(5) {
+		t.Errorf("statuses add up to %d of %d", sum, all)
 	}
-	if rows, next := w.list(5, matchStatus("nope"), 0, 25, now); len(rows) != 0 || next != 0 {
+	if page := table.filter("nope", 0, 25); len(page.rows) != 0 || page.more || page.total != 0 {
 		t.Error("an unknown status lists rows")
 	}
 }
@@ -326,7 +327,7 @@ func TestArchiveRowsStayInTheirYear(t *testing.T) {
 		prev := time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)
 		for row := range uint32(archiveRows) {
 			i := archiveIndex(g, row)
-			r := w.record(3, i, now)
+			r := w.record(3, i, 0, now)
 			if !w.exists(3, i) || r.created.Year() != w.baseYear-int(g) || !r.created.Before(prev) || r.created.After(monthStart(now)) {
 				t.Fatalf("archive %d row %d: created %v", g, row, r.created)
 			}

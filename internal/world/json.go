@@ -38,6 +38,8 @@ func (w *World) appendJSON(b []byte, v any) []byte {
 	switch v := v.(type) {
 	case string:
 		return appendQuoted(b, v)
+	case *string: // like string, but putting it into an object allocates nothing
+		return appendQuoted(b, *v)
 	case number:
 		return append(b, v...)
 	case int:

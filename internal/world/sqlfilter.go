@@ -14,19 +14,13 @@ import (
 //
 // on PostgreSQL and paged the result itself: a LIMIT in the query would have to vanish
 // when an injected comment cuts it off. There is no database: the text after the
-// opening quote is parsed and the condition is evaluated once for each status a row can
-// have. That is enough to answer boolean, error, time and UNION probes the way a real
-// injection would.
+// opening quote is parsed, and the condition is evaluated once for each status a row can
+// have, or for the newest rows if it asks for other columns. That is enough to answer
+// boolean, error, time and UNION probes the way a real injection would.
 
 const sqlTail = "' ORDER BY created_at DESC"
 
-var (
-	sqlColumns = list("id,name,email,country,city,status,tier")
-	// The rest of the table, as the SQL dump shows it.
-	sqlHidden = list("phone,lifetime_value,currency,last_login_at,created_at,deleted_at,notes")
-	// Tables that exist, but that the API's database role may not read.
-	sqlTables = list("api_clients,users,exports,audit_events,schema_migrations,ar_internal_metadata")
-)
+var sqlColumns = list("id,name,email,country,city,status,tier")
 
 const (
 	maxSQL   = 8 << 10 // longest parameter that is parsed
@@ -34,22 +28,26 @@ const (
 	maxSleep = 5       // seconds until the statement timeout
 )
 
-// sqlResult is what the query would do.
+// sqlResult is one page of what the query returns.
 type sqlResult struct {
-	rows          match
-	limit, offset int   // of an injected LIMIT; limit is -1 without one
-	union         []val // one row added by UNION SELECT
-	sleep         time.Duration
-	err           string // PostgreSQL's error as the Ruby driver words it
+	union [][]val // rows added by UNION SELECT; they come first
+	rows  []*record
+	next  uint32 // row index the next page starts at
+	more  bool   // there is a next page
+	total int    // rows on all pages
+	sleep time.Duration
+	err   string // PostgreSQL's error as the Ruby driver words it
 }
 
-// filter runs the query with raw as the status parameter.
-func (w *World) filter(raw string) (res sqlResult) {
+// filter runs the query with raw as the status parameter. The page starts at row index
+// from and has up to limit rows.
+func (t *table) filter(raw string, from uint32, limit int) (res sqlResult) {
+	w := t.w
 	if !strings.Contains(raw, "'") {
-		return sqlResult{rows: matchStatus(raw), limit: -1}
+		return t.all(matchStatus(raw), from, limit)
 	}
 	head := "SELECT " + strings.Join(sqlColumns, ", ") + " FROM " + w.noun + " WHERE deleted_at IS NULL AND status = "
-	p := &parser{w: w, q: head + "'" + raw + sqlTail, limit: -1}
+	p := &parser{w: w, t: t, q: head + "'" + raw + sqlTail, limit: -1}
 	defer func() {
 		if r := recover(); r != nil {
 			e, ok := r.(sqlError)
@@ -57,51 +55,94 @@ func (w *World) filter(raw string) (res sqlResult) {
 				panic(r)
 			}
 			res = sqlResult{err: p.describe(e)}
+			if e == errTimeout {
+				res.sleep = maxSleep * time.Second
+			}
 		}
 	}()
 	if len(raw) > maxSQL {
 		panic(errTooDeep)
 	}
 	p.lex(len(head))
-	cond := p.statement()
+	where := p.statement()
+	// Reading rows takes a few milliseconds. One request at a time does it, so that a
+	// flood of them cannot keep more than one processor busy.
+	w.scanning.Lock()
+	defer w.scanning.Unlock()
+	c := judge(where, p.order)
 
-	slept := 0.0
-	for i, status := range statusNames {
-		e := env{status: status}
-		if truth(cond(&e), "WHERE", -1).b && !p.intersect {
-			res.rows |= 1 << i
+	// The result is what UNION adds and then the table's rows. An injected LIMIT cuts a
+	// piece out of that before the application takes its page.
+	slept, added := 0.0, 0
+	sizes := make([]int, len(p.unions))
+	for i, s := range p.unions {
+		var e env
+		for _, row := range s.slice(&e, 0, 1) {
+			s.fit(row) // PostgreSQL checks the types whatever the LIMIT
 		}
 		slept = max(slept, e.sleep)
+		sizes[i] = s.size(&env{})
+		added += sizes[i]
 	}
-	e := env{}
-	for _, item := range p.union {
-		res.union = append(res.union, item(&e))
+	if p.behind != nil {
+		panic(*p.behind)
 	}
-	res.limit, res.offset = p.limit, p.offset
-	slept = max(slept, e.sleep)
+	lo, hi := p.offset, added+t.count(c)
+	if p.limit >= 0 {
+		hi = min(hi, lo+p.limit)
+	}
+	lo = min(lo, hi)
+	res.total = hi - lo
+	end := min(lo+limit, hi)
+	if from > 0 { // the page follows another, so what UNION added is behind it
+		lo, end, added = 0, limit, 0
+	} else {
+		at := 0
+		for i, s := range p.unions {
+			var e env
+			for _, row := range s.slice(&e, lo-at, end-at) {
+				res.union = append(res.union, s.fit(row))
+			}
+			slept = max(slept, e.sleep)
+			at += sizes[i]
+		}
+	}
+	res.rows, res.next, res.more = t.page(c, from, max(lo-added, 0), max(end-max(lo, added), 0))
+	if p.limit >= 0 || p.offset > 0 {
+		res.more = false
+	}
+	slept = max(slept, c.sleep)
 	res.sleep = time.Duration(min(slept, maxSleep) * float64(time.Second))
 	if slept > maxSleep {
-		res = sqlResult{sleep: res.sleep, err: p.describe(errTimeout)}
+		return sqlResult{sleep: res.sleep, err: p.describe(errTimeout)}
 	}
+	return res
+}
+
+// all returns a page of the rows with the given statuses.
+func (t *table) all(m match, from uint32, limit int) (res sqlResult) {
+	c := condition{match: m}
+	res.rows, res.next, res.more = t.page(&c, from, 0, limit)
+	res.total = t.count(&c)
 	return res
 }
 
 // sqlError aborts parsing or evaluation. pos is its place in the query, or -1.
 type sqlError struct {
-	class, text string
-	pos         int
-	hint        string
+	text string
+	pos  int
+	hint string
 }
 
 var (
-	errTooDeep = sqlError{"StatementTooComplex", "stack depth limit exceeded", -1, ""}
-	errTimeout = sqlError{"QueryCanceled", "canceling statement due to statement timeout", -1, ""}
+	errTooDeep = sqlError{"stack depth limit exceeded", -1, ""}
+	errTimeout = sqlError{"canceling statement due to statement timeout", -1, ""}
 )
 
 const hintCasts = "You might need to add explicit type casts."
 
 func errOperator(l, op, r string, pos int) sqlError {
-	return sqlError{"UndefinedFunction", "operator does not exist: " + l + " " + op + " " + r, pos,
+	return sqlError{"operator does not exist: " + l + " " + op + " " + r, pos,
 		"No operator matches the given name and argument types. " + hintCasts}
 }
 
@@ -110,21 +151,24 @@ func errFunction(name string, args []val, pos int) sqlError {
 	for i, a := range args {
 		types[i] = a.typeName()
 	}
-	return sqlError{"UndefinedFunction", "function " + name + "(" + strings.Join(types, ", ") + ") does not exist", pos,
+	return sqlError{"function " + name + "(" + strings.Join(types, ", ") + ") does not exist", pos,
 		"No function matches the given name and argument types. " + hintCasts}
 }
 
 func errGrouping(table string) sqlError {
-	return sqlError{"GroupingError", `column "` + table + `.id" must appear in the GROUP BY clause or be used in an aggregate function`, len("SELECT "), ""}
+	return sqlError{`column "` + table + `.id" must appear in the GROUP BY clause or be used in an aggregate function`, len("SELECT "), ""}
 }
 
-// describe words e like the pg gem, with libpq's excerpt of the query.
+// describe words e like PostgreSQL's client library, with its excerpt of the query.
 func (p *parser) describe(e sqlError) string {
-	msg := "PG::" + e.class + ": ERROR:  " + e.text + "\n"
+	msg := "ERROR:  " + e.text + "\n"
 	if e.pos >= 0 {
 		msg += p.excerpt(e.pos)
 	}
-	if e.hint != "" {
+	switch {
+	case strings.HasPrefix(e.hint, "DETAIL:"):
+		msg += e.hint + "\n"
+	case e.hint != "":
 		msg += "HINT:  " + e.hint + "\n"
 	}
 	return msg

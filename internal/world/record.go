@@ -67,8 +67,9 @@ var noteForms = []string{
 	"Delivery address changed on order %d", "Called about late parcel, order %d", "Payment plan agreed, %d instalments",
 }
 
-// record derives row i. It is a pure function of the session, the index and the month.
-func (w *World) record(sid, i uint32, now time.Time) record {
+// record derives row i, whose status the caller has from dealer. It is a pure function
+// of the session, the index and the month.
+func (w *World) record(sid, i uint32, status uint8, now time.Time) record {
 	st := w.stream(domainRecord, sid, i)
 	loc := w.home
 	if !st.pct(38) {
@@ -103,7 +104,7 @@ func (w *World) record(sid, i uint32, now time.Time) record {
 		phone:    loc.dial + "*******" + st.chars(3, digits),
 		country:  loc.country,
 		city:     st.pick(loc.city),
-		status:   statusNames[w.statuses(sid, i/blockRows)[i%blockRows]],
+		status:   statusNames[status],
 		tier:     w.tiers[0],
 		currency: loc.currency,
 		value:    "0",
@@ -182,6 +183,19 @@ func (w *World) statuses(sid, block uint32) *[blockRows]uint8 {
 	return &out
 }
 
+// dealer returns the status of one row after the other. A block costs as much as the
+// rest of a row, so it is dealt once and not for each of its rows.
+func (w *World) dealer(sid uint32) func(i uint32) uint8 {
+	var block uint32
+	var dealt *[blockRows]uint8
+	return func(i uint32) uint8 {
+		if b := i / blockRows; dealt == nil || b != block {
+			block, dealt = b, w.statuses(sid, b)
+		}
+		return dealt[i%blockRows]
+	}
+}
+
 // match is the set of statuses selected, one bit each.
 type match uint8
 
@@ -213,30 +227,6 @@ func (w *World) count(sid uint32, m match) (n uint32) {
 		}
 	}
 	return n
-}
-
-// list returns up to limit rows selected by m, starting at row index from, and the
-// index to continue at, or 0 when there are no more.
-func (w *World) list(sid uint32, m match, from uint32, limit int, now time.Time) (rows []record, next uint32) {
-	if m == 0 {
-		return nil, 0
-	}
-	var block *[blockRows]uint8
-	for i, total := from, w.total(sid); i < total; i++ {
-		if m != matchAll {
-			if block == nil || i%blockRows == 0 {
-				block = w.statuses(sid, i/blockRows)
-			}
-			if !m.has(block[i%blockRows]) {
-				continue
-			}
-		}
-		if len(rows) == limit {
-			return rows, i
-		}
-		rows = append(rows, w.record(sid, i, now))
-	}
-	return rows, 0
 }
 
 // staff is one back-office user. Passwords are bcrypt hashes of nothing.

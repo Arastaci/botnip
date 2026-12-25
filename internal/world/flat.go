@@ -126,7 +126,6 @@ func (v view) High() string     { return v.w.high }
 func (v view) Version() string  { return v.w.version }
 func (v view) Postgres() string { return v.w.postgres }
 func (v view) Region() string   { return v.w.region }
-func (v view) Tiers() []string  { return v.w.tiers }
 func (v view) Newest() int      { return v.w.baseYear }
 func (v view) Oldest() int      { return v.w.baseYear - archiveCount + 1 }
 func (v view) ClientID() string { return v.w.clientID(v.sid) }

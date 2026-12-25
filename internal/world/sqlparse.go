@@ -1,9 +1,11 @@
 package world
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type tokenKind uint8
@@ -26,19 +28,111 @@ type sqlToken struct {
 // parser turns the query, from its first string literal on, into functions that
 // evaluate it. Errors travel as panics of type sqlError.
 type parser struct {
-	w         *World
-	q         string
-	toks      []sqlToken
-	i         int
-	depth     int
-	when      phase     // latest phase of what was parsed since operand reset it
-	anyName   bool      // inside a SELECT ... FROM, whose columns are not known
-	late      *sqlError // first error PostgreSQL finds only after parsing
-	denied    *sqlError // first relation the role may not read; found last of all
-	union     []expr
-	intersect bool
-	limit     int
-	offset    int
+	w       *World
+	t       *table
+	q       string
+	toks    []sqlToken
+	i       int
+	depth   int
+	when    phase // latest phase of what was parsed since operand reset it
+	scope   scope
+	total   bool      // an aggregate function was parsed since a SELECT reset it
+	members bool      // and it was not count(*)
+	where   bool      // this is a condition, not something a SELECT returns
+	late    *sqlError // first error PostgreSQL finds only after parsing
+	behind  *sqlError // an unknown name in the ORDER BY of a UNION; found after its types
+	denied  *sqlError // first relation the role may not read; found last of all
+	unions  []*selection
+	order   []orderKey
+	limit   int
+	offset  int
+	nothing bool // INTERSECT leaves no row
+	built   int  // bytes, see spend
+}
+
+// scope says what a column name can mean.
+type scope struct {
+	own   bool              // in a SELECT that reads just the table
+	view  *rowset           // in one that reads just this
+	parts map[string]string // relations that the view joins, by the names they have in the query
+	any   bool              // in one that reads something else
+	names []string          // columns of that, if they are known
+	alias string            // of the relation
+}
+
+// relation is the name that stands for a whole row.
+func (p *parser) relation() string {
+	switch {
+	case p.scope.alias != "":
+		return p.scope.alias
+	case p.scope.view != nil:
+		return p.scope.view.name
+	case p.scope.any:
+		return ""
+	}
+	return p.w.noun
+}
+
+// columns returns those of the relation that names refer to here.
+func (p *parser) columns() (names []string, columns []expr) {
+	switch {
+	case p.scope.view != nil:
+		for i := range p.scope.view.columns {
+			columns = append(columns, cell(i))
+		}
+		return p.scope.view.columns, columns
+	case p.scope.any && p.scope.names == nil:
+		return []string{"?column?"}, []expr{opaque}
+	case p.scope.any:
+		for range p.scope.names {
+			columns = append(columns, opaque)
+		}
+		return p.scope.names, columns
+	}
+	for _, name := range columnNames {
+		columns = append(columns, tableColumn(name))
+	}
+	return columnNames, columns
+}
+
+// cell is a column of a view.
+func cell(i int) expr {
+	return func(e *env) val {
+		if i < len(e.cells) {
+			return e.cells[i]
+		}
+		return val{kind: valOpaque}
+	}
+}
+
+// tableColumn is a column of the table.
+func tableColumn(name string) expr {
+	switch name {
+	case "status":
+		return func(e *env) val { return val{kind: valString, s: e.status, typ: columnTypes[name]} }
+	case "deleted_at": // the query selects rows where it is null
+		return func(*env) val { return val{} }
+	}
+	return func(e *env) val { return e.column(name) }
+}
+
+// wholeRow is the name of a relation where a column is expected.
+func (p *parser) wholeRow() expr {
+	names, columns := p.columns()
+	typ := "record"
+	if p.scope.view == nil {
+		typ = p.w.noun
+	}
+	return func(e *env) val {
+		cells := make([]val, len(columns))
+		for i, c := range columns {
+			if cells[i] = c(e); cells[i].kind == valOpaque {
+				return cells[i]
+			}
+		}
+		p.spend(len(cells) * valBytes)
+		return val{kind: valString, typ: typ, s: p.tupleText(cells, "(", ")"), tuple: &tuple{names, cells}}
+	}
 }
 
 func (p *parser) lex(i int) {
@@ -181,7 +275,11 @@ func quoted(s string, quote byte, escapes bool) (text string, n int) {
 		switch {
 		case escapes && s[i] == '\\' && i+1 < len(s):
 			i++
-			b.WriteByte(s[i])
+			if at := strings.IndexByte("bfnrt", s[i]); at >= 0 {
+				b.WriteByte("\b\f\n\r\t"[at])
+			} else {
+				b.WriteByte(s[i])
+			}
 		case s[i] != quote:
 			b.WriteByte(s[i])
 		case i+1 < len(s) && s[i+1] == quote:
@@ -206,7 +304,7 @@ func dollarTag(s string) string {
 func (p *parser) peek() sqlToken {
 	t := p.toks[p.i]
 	if t.kind == tokBad {
-		panic(sqlError{"SyntaxError", t.text, t.start, ""})
+		panic(sqlError{t.text, t.start, ""})
 	}
 	return t
 }
@@ -215,9 +313,9 @@ func (p *parser) peek() sqlToken {
 func (p *parser) unexpected() {
 	t := p.peek()
 	if t.kind == tokEnd {
-		panic(sqlError{"SyntaxError", "syntax error at end of input", len(p.q), ""})
+		panic(sqlError{"syntax error at end of input", len(p.q), ""})
 	}
-	panic(sqlError{"SyntaxError", `syntax error at or near "` + clip(p.q[t.start:t.end], 60) + `"`, t.start, ""})
+	panic(sqlError{`syntax error at or near "` + clip(p.q[t.start:t.end], 60) + `"`, t.start, ""})
 }
 
 func (p *parser) accept(kind tokenKind, any ...string) string {
@@ -246,15 +344,23 @@ func (p *parser) later(e sqlError) {
 
 // statement parses everything after "status = " and returns the WHERE condition.
 func (p *parser) statement() expr {
+	p.where = true
 	cond := p.or()
+	p.where = false
+	outer := cond
 	for p.peek().kind != tokEnd {
 		if set := p.word("union", "intersect", "except"); set != "" {
-			p.setOperation(set)
+			if more := p.setOperation(set); more != nil {
+				before := outer
+				outer = func(e *env) val {
+					return val{kind: valBool, b: truth(before(e), "WHERE", -1).b || truth(more(e), "WHERE", -1).b}
+				}
+			}
 		} else if p.op(";") != "" {
 			if p.peek().kind != tokEnd {
-				panic(sqlError{"SyntaxError", "cannot insert multiple commands into a prepared statement", -1, ""})
+				panic(sqlError{"cannot insert multiple commands into a prepared statement", -1, ""})
 			}
-		} else if before := p.i; !p.clauses() || p.i == before {
+		} else if !p.grouping(nil) && !p.ordering(nil) {
 			p.unexpected()
 		}
 	}
@@ -264,38 +370,95 @@ func (p *parser) statement() expr {
 	if p.denied != nil {
 		panic(*p.denied)
 	}
-	return cond
+	if p.nothing {
+		return func(*env) val { return val{} }
+	}
+	return outer
 }
 
-func (p *parser) setOperation(kind string) {
-	p.word("all", "distinct")
+// setOperation parses what follows UNION, INTERSECT or EXCEPT. If it is a UNION that
+// adds rows of the table as they are, it returns their condition: a row that the query
+// already has is not repeated.
+func (p *parser) setOperation(kind string) expr {
+	all := p.word("all", "distinct") == "all"
 	wrapped := p.op("(") != ""
 	p.need(tokWord, "select")
-	at := p.peek().start
-	defer p.scope()()
-	items := p.items()
-	p.from()
-	if p.word("where") != "" {
-		p.or()
-	}
+	start := p.i
+	s := p.selection(wrapped)
 	if wrapped {
 		p.need(tokOp, ")")
 	}
-	if len(items) != len(sqlColumns) {
-		p.later(sqlError{"SyntaxError", "each " + strings.ToUpper(kind) + " query must have the same number of columns", at, ""})
+	if len(s.items) != len(sqlColumns) {
+		p.later(sqlError{"each " + strings.ToUpper(kind) + " query must have the same number of columns", p.toks[start].start, ""})
 	}
-	if kind == "union" {
-		p.union = items
+	p.nothing = p.nothing || kind == "intersect"
+	if kind != "union" {
+		return nil
 	}
-	p.intersect = kind == "intersect"
+	if s.paged() && !all && s.limit < 0 && s.offset == 0 {
+		var columns strings.Builder
+		for _, t := range p.toks[start:min(start+2*len(sqlColumns), len(p.toks))] {
+			columns.WriteString(t.text)
+		}
+		if columns.String() == strings.Join(sqlColumns, ",")+"from" {
+			return s.where
+		}
+	}
+	p.unions = append(p.unions, s)
+	return nil
 }
 
-// scope lets unknown column names pass while a SELECT with a FROM clause is parsed.
-// The returned function ends it.
-func (p *parser) scope() func() {
-	before := p.anyName
+// selection parses a SELECT after that word. ORDER BY and LIMIT only belong to it if it
+// is in parentheses.
+func (p *parser) selection(wrapped bool) *selection {
+	scope, total, members, where := p.scope, p.total, p.members, p.where
+	p.scope, p.total, p.members, p.where = p.lookAhead(), false, false, false
+	s := &selection{p: p, limit: -1, where: func(*env) val { return val{kind: valBool, b: true} }}
+	p.items(s)
+	reads := p.peek().text == "from" // otherwise its names mean what they mean outside
+	var on []expr
+	if reads && p.scope.parts != nil {
+		on = p.join()
+	} else {
+		s.source = p.from()
+	}
+	switch {
+	case !reads || s.source != nil:
+	case p.scope.own:
+		s.t = p.t
+	case p.scope.view != nil:
+		s.view = p.scope.view
+	default: // several relations: no row matches
+		s.view = &rowset{read: func() ([][]val, int) { return nil, 0 }}
+	}
+	if p.word("where") != "" {
+		p.where = true
+		s.where = p.or()
+		p.where = false
+	}
+	for _, condition := range on {
+		where := s.where
+		s.where = func(e *env) val {
+			if !truth(condition(e), "JOIN/ON", -1).b {
+				return val{kind: valBool}
+			}
+			return where(e)
+		}
+	}
+	p.grouping(s)
+	if wrapped {
+		p.ordering(s)
+	}
+	s.total, s.members = p.total, p.members
+	p.scope, p.total, p.members, p.where = scope, total, members, where
+	return s
+}
+
+// lookAhead finds the FROM clause of the SELECT that starts here.
+func (p *parser) lookAhead() scope {
 	depth := 0
-	for _, t := range p.toks[p.i:] {
+	for i := p.i; i < len(p.toks); i++ {
+		t := p.toks[i]
 		if t.kind == tokOp && t.text == "(" {
 			depth++
 		} else if t.kind == tokOp && t.text == ")" {
@@ -304,57 +467,240 @@ func (p *parser) scope() func() {
 		if depth < 0 || depth == 0 && t.kind == tokWord && t.text == "union" {
 			break
 		}
-		if depth == 0 && t.kind == tokWord && t.text == "from" {
-			p.anyName = true
+		if depth > 0 || t.kind != tokWord || t.text != "from" {
+			continue
 		}
+		return p.reads(i + 1)
 	}
-	return func() { p.anyName = before }
+	return p.scope // no FROM: names mean what they mean outside
 }
 
-// clauses parses GROUP BY, HAVING, ORDER BY, LIMIT and OFFSET. It reports false when
-// something else comes first.
-func (p *parser) clauses() bool {
-	any, grouped := false, false
+// reads tells what the FROM clause at token i, if it is only one relation, lets names mean.
+func (p *parser) reads(i int) scope {
+	from := i
+	if p.toks[i].kind == tokOp && p.toks[i].text == "(" && p.toks[i+1].text == "select" {
+		if v, end := p.derived(i + 2); v != nil {
+			if alias, ok := p.alone(end); ok {
+				return scope{view: v, alias: alias}
+			}
+		}
+		return scope{any: true}
+	}
+	if p.toks[i].kind != tokWord {
+		return scope{any: true}
+	}
+	schema := ""
+	if p.toks[i+1].text == "." {
+		schema = p.toks[i].text
+		i += 2
+	}
+	name := p.toks[i].text
+	alias, ok := p.alone(i + 1)
+	switch public := schema == "" || schema == "public"; {
+	case !ok && joinable[name] != "":
+		return p.several(from)
+	case public && name == p.w.noun:
+		return scope{own: true, alias: alias}
+	case public && otherTables[name] != nil:
+		return scope{any: true, names: otherTables[name], alias: alias}
+	default:
+		if v := p.w.catalog(schema, name); v != nil {
+			return scope{view: v, alias: alias}
+		}
+	}
+	return scope{any: true}
+}
+
+// several is what the FROM clause at token i lets names mean if it joins relations of the
+// catalog.
+func (p *parser) several(i int) scope {
+	var relations []string
+	parts := map[string]string{}
 	for {
-		at := p.peek().start
-		switch p.word("group", "having", "order", "limit", "offset") {
+		schema := ""
+		if p.toks[i+1].text == "." {
+			schema = p.toks[i].text
+			i += 2
+		}
+		name := p.toks[i].text
+		if joinable[name] == "" || schema != "" && schema != joinable[name] || slices.Contains(relations, name) ||
+			len(relations) > 0 && joinable[name] != joinable[relations[0]] {
+			return scope{any: true}
+		}
+		relations = append(relations, name)
+		i++
+		alias := p.alias(&i)
+		parts[cmp.Or(alias, name)] = name
+		// Go on behind the next comma or JOIN.
+		for depth := 0; ; i++ {
+			t := p.toks[i]
+			if t.kind == tokEnd || depth == 0 && (t.kind == tokOp && (t.text == ")" || t.text == ";") || t.kind == tokWord && slices.Contains(fromEnd, t.text)) {
+				return scope{view: p.w.joined(relations), parts: parts}
+			}
+			if depth == 0 && (t.kind == tokOp && t.text == "," || t.kind == tokWord && t.text == "join") {
+				i++
+				break
+			}
+			if t.kind == tokOp && t.text == "(" {
+				depth++
+			} else if t.kind == tokOp && t.text == ")" {
+				depth--
+			}
+		}
+	}
+}
+
+// alias reads the optional alias of a relation at token i and moves i behind it.
+func (p *parser) alias(i *int) (alias string) {
+	if p.toks[*i].kind == tokWord && p.toks[*i].text == "as" {
+		*i++
+	}
+	if t := p.toks[*i]; t.kind == tokWord && !slices.Contains(fromEnd, t.text) && !slices.Contains(joins, t.text) {
+		alias = t.text
+		*i++
+	}
+	return alias
+}
+
+// alone reports whether the FROM clause ends at token i, but for an alias.
+func (p *parser) alone(i int) (alias string, ok bool) {
+	alias = p.alias(&i)
+	t := p.toks[i]
+	return alias, t.kind == tokEnd || t.kind == tokOp && (t.text == ")" || t.text == ";") || t.kind == tokWord && slices.Contains(fromEnd, t.text)
+}
+
+// derived parses the SELECT in parentheses whose first token after that word is i, and
+// goes back. end is the token behind it.
+func (p *parser) derived(i int) (v *rowset, end int) {
+	if p.depth++; p.depth > maxDepth {
+		panic(errTooDeep)
+	}
+	before, when := p.i, p.when
+	defer func() {
+		p.i, p.when = before, when
+		p.depth--
+	}()
+	p.i = i
+	s := p.selection(true)
+	if p.op(")") == "" {
+		return nil, 0
+	}
+	return &rowset{columns: s.names, read: sync.OnceValues(func() ([][]val, int) {
+		var e env
+		return s.slice(&e, 0, scanRows), s.size(&e)
+	})}, p.i
+}
+
+var joins = list("cross,full,inner,join,left,natural,on,right,tablesample,using")
+
+// grouping parses GROUP BY and HAVING of s, or of the API's own query if s is nil. It
+// reports false when something else comes first.
+func (p *parser) grouping(s *selection) bool {
+	any, grouped := false, s != nil
+	for {
+		switch p.word("group", "having") {
 		case "group":
 			p.need(tokWord, "by")
 			for more := true; more; more = p.op(",") != "" {
-				t := p.peek()
+				first := p.i
+				if s != nil {
+					s.by = append(s.by, p.output("GROUP BY", s))
+					continue
+				}
 				p.or()
-				p.position("GROUP BY", t)
-				grouped = grouped || t.text == "1" || t.text == "id"
-			}
-			if !grouped {
-				p.later(errGrouping(p.w.noun))
+				grouped = p.position("GROUP BY", first, len(sqlColumns)) == 1 || grouped || p.toks[first].text == "id"
 			}
 		case "having":
-			p.or()
-			if !grouped {
-				p.later(errGrouping(p.w.noun))
+			if h := p.or(); s != nil {
+				s.having = h
 			}
+		default:
+			return any
+		}
+		if !grouped {
+			p.later(errGrouping(p.w.noun))
+		}
+		any = true
+	}
+}
+
+// ordering parses ORDER BY, LIMIT and OFFSET of s, or of the whole query if s is nil. It
+// reports false when something else comes first.
+func (p *parser) ordering(s *selection) bool {
+	order, limit, offset := &p.order, &p.limit, &p.offset
+	if s != nil {
+		order, limit, offset = &s.order, &s.limit, &s.offset
+	}
+	any := false
+	for {
+		at := p.peek().start
+		switch p.word("order", "limit", "offset") {
 		case "order":
-			p.need(tokWord, "by")
-			for more := true; more; more = p.op(",") != "" {
-				t := p.peek()
-				p.or()
-				p.position("ORDER BY", t)
-				p.word("asc", "desc")
-			}
+			*order = p.orderBy(func() expr {
+				if s != nil {
+					return p.output("ORDER BY", s)
+				}
+				first := p.i
+				of := p.or()
+				if n := p.position("ORDER BY", first, len(sqlColumns)); n > 0 {
+					return tableColumn(sqlColumns[n-1])
+				}
+				if t := p.toks[first]; p.i == first+1 && t.kind == tokWord && p.unions != nil && !slices.Contains(sqlColumns, t.text) {
+					// Only the output columns are left.
+					p.behind = &sqlError{`column "` + clip(t.text, 60) + `" does not exist`, t.start, ""}
+				}
+				return of
+			})
 		case "limit":
 			n := p.count()
 			if p.op(",") != "" {
-				panic(sqlError{"SyntaxError", "LIMIT #,# syntax is not supported", at, "Use separate LIMIT and OFFSET clauses."})
+				panic(sqlError{"LIMIT #,# syntax is not supported", at, "Use separate LIMIT and OFFSET clauses."})
 			}
-			p.limit = n
+			*limit = n
 		case "offset":
-			p.offset = p.count()
+			*offset = p.count()
 		default:
 			return any
 		}
 		any = true
 	}
+}
+
+// orderBy parses what follows ORDER, whose expressions item parses.
+func (p *parser) orderBy(item func() expr) (keys []orderKey) {
+	p.need(tokWord, "by")
+	for more := true; more; more = p.op(",") != "" {
+		first := p.i
+		key := orderKey{of: item()}
+		created := p.i == first+1 && p.toks[first].text == "created_at"
+		key.desc = p.word("asc", "desc") == "desc"
+		key.natural = created && key.desc
+		if p.word("nulls") != "" {
+			key.nulls, key.natural = p.word("first", "last"), false
+		}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+// output parses an item of ORDER BY or GROUP BY: an expression, or the number or name of
+// one of the columns that s returns.
+func (p *parser) output(clause string, s *selection) expr {
+	first := p.i
+	if t := p.peek(); t.kind == tokWord {
+		next := p.toks[first+1]
+		single := next.kind == tokEnd || next.kind == tokWord || next.text == "," || next.text == ")" || next.text == ";"
+		known, _ := p.columns()
+		if i := slices.Index(s.names, t.text); i >= 0 && single && (clause == "ORDER BY" || !slices.Contains(known, t.text)) {
+			p.i++
+			return s.items[i]
+		}
+	}
+	of := p.or()
+	if n := p.position(clause, first, len(s.items)); n > 0 {
+		return s.items[n-1]
+	}
+	return of
 }
 
 // count parses the operand of LIMIT or OFFSET.
@@ -363,39 +709,75 @@ func (p *parser) count() int {
 	return int(min(max(cast(p.concat()(&e), "bigint").n, 0), 1e6))
 }
 
-// position checks an ORDER BY or GROUP BY item that is the single token t.
-func (p *parser) position(clause string, t sqlToken) {
-	if p.toks[p.i-1] != t {
-		return
+// position checks an ORDER BY or GROUP BY item, from the token first on, if it is a single
+// token but for parentheses. When that is the number of one of the columns, it returns it.
+func (p *parser) position(clause string, first, columns int) int {
+	i := first
+	for p.toks[i].text == "(" {
+		i++
 	}
+	if p.i-1 != 2*i-first {
+		return 0
+	}
+	t := p.toks[i]
 	n, err := strconv.Atoi(t.text)
 	switch {
 	case t.kind == tokString, t.kind == tokNumber && err != nil:
-		p.later(sqlError{"SyntaxError", "non-integer constant in " + clause, t.start, ""})
-	case t.kind == tokNumber && (n < 1 || n > len(sqlColumns)):
-		p.later(sqlError{"InvalidColumnReference", clause + " position " + clip(t.text, 20) + " is not in select list", t.start, ""})
-	case t.kind == tokWord && p.union != nil && !slices.Contains(sqlColumns, t.text): // only output columns are left
-		p.later(sqlError{"UndefinedColumn", `column "` + clip(t.text, 60) + `" does not exist`, t.start, ""})
+		p.later(sqlError{"non-integer constant in " + clause, t.start, ""})
+	case t.kind == tokNumber && (n < 1 || n > columns):
+		p.later(sqlError{clause + " position " + clip(t.text, 20) + " is not in select list", t.start, ""})
+	case t.kind == tokNumber:
+		return n
+	}
+	return 0
+}
+
+// items parses what s returns.
+func (p *parser) items(s *selection) {
+	s.distinct = p.word("distinct", "all") == "distinct"
+	for {
+		first, at := p.i, p.peek().start
+		if p.peek().kind == tokWord && p.toks[first+1].text == "." && p.toks[first+2].text == "*" {
+			p.i += 2
+		}
+		if p.op("*") != "" {
+			names, columns := p.columns()
+			s.names, s.items = append(s.names, names...), append(s.items, columns...)
+			for range columns {
+				s.at = append(s.at, at)
+			}
+		} else {
+			item := p.or()
+			name := p.label(first)
+			if t := p.peek(); p.word("as") != "" || t.kind == tokWord && !slices.Contains(reserved, t.text) {
+				name = p.name()
+			}
+			s.names, s.items, s.at = append(s.names, name), append(s.items, item), append(s.at, at)
+		}
+		if p.op(",") == "" {
+			return
+		}
 	}
 }
 
-// items parses a comma-separated list of expressions.
-func (p *parser) items() []expr {
-	p.word("distinct", "all")
-	var out []expr
-	for {
-		if p.op("*") != "" {
-			out = append(out, opaque)
-		} else {
-			out = append(out, p.or())
-		}
-		if p.word("as") != "" {
-			p.name()
-		}
-		if p.op(",") == "" {
-			return out
-		}
+// label is what PostgreSQL calls a column made of the tokens from first on.
+func (p *parser) label(first int) string {
+	i := first
+	for p.toks[i+1].text == "." && p.toks[i+2].kind == tokWord {
+		i += 2
 	}
+	if next := p.toks[i+1].text; p.toks[i].kind == tokWord && (i+1 == p.i || next == "(" || next == "::") {
+		return p.toks[i].text
+	}
+	return "?column?"
+}
+
+// list parses a comma-separated list of expressions.
+func (p *parser) list() (out []expr) {
+	for more := true; more; more = p.op(",") != "" {
+		out = append(out, p.or())
+	}
+	return out
 }
 
 // name consumes any identifier.
@@ -408,10 +790,14 @@ func (p *parser) name() string {
 	return t.text
 }
 
-var sqlViews = list("pg_user,pg_shadow,pg_roles,pg_group,pg_tables,pg_views,pg_indexes,pg_settings,pg_stat_activity,pg_stat_user_tables,pg_statio_user_tables,pg_stats")
+// sqlViews are views of the catalog, there to tell them from tables and from nothing.
+var sqlViews = list("pg_user,pg_shadow,pg_roles,pg_group,pg_tables,pg_views,pg_indexes,pg_settings,pg_stat_activity,pg_stat_user_tables," +
+	"pg_statio_user_tables,pg_stats,applicable_roles,check_constraints,column_privileges,columns,constraint_column_usage,constraint_table_usage," +
+	"domains,element_types,enabled_roles,key_column_usage,parameters,referential_constraints,role_column_grants,role_routine_grants," +
+	"role_table_grants,routine_privileges,routines,schemata,sequences,table_constraints,table_privileges,tables,triggers,usage_privileges,views")
 
 // from parses an optional FROM clause. A function in it is evaluated by the returned
-// expression; any relation is one the database role may not read.
+// expression. What reads several relations returns nothing, or what the role may not read.
 func (p *parser) from() (scan expr) {
 	if p.word("from") == "" {
 		return nil
@@ -420,9 +806,9 @@ func (p *parser) from() (scan expr) {
 	switch {
 	case t.kind == tokWord && p.toks[p.i+1].text == "(":
 		scan = p.primary()
-	case t.kind == tokWord:
-		p.relation()
-	case t.text != "(":
+	case t.kind == tokWord && p.scope.view == nil:
+		p.table()
+	case t.kind != tokWord && t.text != "(":
 		p.unexpected()
 	}
 	// Aliases, joins and conditions change nothing now; only their shape matters.
@@ -438,13 +824,46 @@ func (p *parser) from() (scan expr) {
 			depth--
 		case depth == 0 && t.kind == tokWord && slices.Contains(fromEnd, t.text):
 			return scan
+		case depth == 0 && t.text == "join" || depth == 0 && t.text == ",":
+			if next := p.toks[p.i+1]; next.kind == tokWord && p.toks[p.i+2].text != "(" {
+				p.i++
+				p.table()
+				p.i--
+			}
+		}
+	}
+}
+
+// join parses a FROM clause that several has looked at, and returns its conditions.
+func (p *parser) join() (on []expr) {
+	p.need(tokWord, "from")
+	for {
+		for p.name(); p.op(".") != ""; {
+			p.name()
+		}
+		p.alias(&p.i)
+		if p.word("on") != "" {
+			on = append(on, p.or())
+		} else if p.word("using") != "" {
+			p.need(tokOp, "(")
+			p.list()
+			p.need(tokOp, ")")
+		}
+		if p.op(",") != "" {
+			continue
+		}
+		for p.word("cross", "full", "inner", "left", "natural", "outer", "right") != "" {
+		}
+		if p.word("join") == "" {
+			return on
 		}
 	}
 }
 
 var fromEnd = list("where,group,having,order,limit,offset,union,intersect,except")
 
-func (p *parser) relation() {
+// table checks a name in a FROM clause.
+func (p *parser) table() {
 	at := p.peek().start
 	schema, name := "", p.name()
 	for p.op(".") != "" {
@@ -453,20 +872,20 @@ func (p *parser) relation() {
 	kind, exists := "table", false
 	switch schema {
 	case "", "public", "pg_catalog":
-		exists = strings.HasPrefix(name, "pg_") || name == p.w.noun || slices.Contains(sqlTables, name)
+		exists = strings.HasPrefix(name, "pg_") || name == p.w.noun || otherTables[name] != nil
 		if slices.Contains(sqlViews, name) {
 			kind = "view"
 		}
 	case "information_schema":
-		kind, exists = "view", true
+		kind, exists = "view", slices.Contains(sqlViews, name)
 	}
 	if schema != "" && !exists {
 		name = schema + "." + name
 	}
 	if !exists {
-		p.later(sqlError{"UndefinedTable", `relation "` + clip(name, 60) + `" does not exist`, at, ""})
-	} else if p.denied == nil {
-		p.denied = &sqlError{"InsufficientPrivilege", "permission denied for " + kind + " " + clip(name, 60), -1, ""}
+		p.later(sqlError{`relation "` + clip(name, 60) + `" does not exist`, at, ""})
+	} else if p.denied == nil && name != p.w.noun && p.w.catalog(schema, name) == nil {
+		p.denied = &sqlError{"permission denied for " + kind + " " + clip(name, 60), -1, ""}
 	}
 }
 
@@ -540,22 +959,39 @@ func (p *parser) comparison() expr {
 			l = p.membership(l)
 		}
 	}
-	for p.word("is") != "" {
+	for {
+		at, a := p.peek().start, l
+		if p.word("is") == "" {
+			return l
+		}
 		negate := p.word("not") != ""
-		what, a := p.word("null", "true", "false", "unknown"), l
+		if p.word("distinct") != "" {
+			p.need(tokWord, "from")
+			b := p.concat()
+			l = func(e *env) val {
+				v := same(a(e), b(e), at)
+				v.b = v.b == negate
+				return v
+			}
+			continue
+		}
+		what := p.word("null", "true", "false", "unknown")
 		if what == "" {
 			p.unexpected()
 		}
 		l = func(e *env) val {
 			v := a(e)
 			is := v.kind == valNull
-			if what == "true" || what == "false" {
+			switch {
+			case what == "true" || what == "false":
 				is = v.kind == valBool && v.b == (what == "true")
+			case v.tuple != nil && v.tuple.names != nil: // a row is one or the other if all its columns are
+				is = !slices.ContainsFunc(v.tuple.cells, func(c val) bool { return c.known() != negate })
+				return val{kind: valBool, b: is}
 			}
 			return val{kind: valBool, b: is != negate}
 		}
 	}
-	return l
 }
 
 // membership parses LIKE, IN and BETWEEN after l.
@@ -563,13 +999,14 @@ func (p *parser) membership(l expr) expr {
 	start, at := p.i, p.peek().start
 	negate := p.word("not") != ""
 	var test expr
+	not := map[bool]string{true: "!"}[negate]
 	switch p.word("like", "ilike", "between", "in") {
 	case "like":
 		pattern := p.concat()
-		test = func(e *env) val { return matchLike(l(e), pattern(e)) }
+		test = func(e *env) val { return p.matchLike(not+"~~", l(e), pattern(e), at) }
 	case "ilike":
 		pattern := p.concat()
-		test = func(e *env) val { return matchLike(lower(l(e)), lower(pattern(e))) }
+		test = func(e *env) val { return p.matchLike(not+"~~*", lower(l(e)), lower(pattern(e)), at) }
 	case "between":
 		low := p.concat()
 		p.need(tokWord, "and")
@@ -581,11 +1018,15 @@ func (p *parser) membership(l expr) expr {
 	case "in":
 		p.need(tokOp, "(")
 		if t := p.peek(); t.kind == tokWord && t.text == "select" {
-			p.subselect()
-			return opaque
+			s, several := p.subselect(true)
+			if several {
+				return opaque
+			}
+			test = func(e *env) val { return s.has(l(e), e, at) }
+			break
 		}
 		var parts []operand
-		for _, item := range p.items() {
+		for _, item := range p.list() {
 			parts = append(parts, operand{func(e *env) val { return compare("=", l(e), item(e), at) }, at, folded})
 		}
 		p.need(tokOp, ")")
@@ -595,7 +1036,11 @@ func (p *parser) membership(l expr) expr {
 		return l
 	}
 	if negate {
-		return func(e *env) val { return not(test(e)) }
+		return func(e *env) val {
+			v := test(e)
+			v.b = !v.b
+			return v
+		}
 	}
 	return test
 }
@@ -616,7 +1061,9 @@ func (p *parser) concat() expr {
 			case op != "||" || x.kind == valOpaque || y.kind == valOpaque:
 				return val{kind: valOpaque}
 			}
-			return str(x.text() + y.text())
+			s, t := x.text(), y.text()
+			p.spend(len(s) + len(t))
+			return str(s + t)
 		}
 	}
 }
@@ -659,11 +1106,14 @@ func (p *parser) unary() expr {
 	}
 	l := p.primary()
 	for {
-		if p.op("::") != "" {
+		if at := p.peek().start; p.op("::") != "" {
 			typ, a := p.typeName(), l
-			l = func(e *env) val { return cast(a(e), typ) }
+			l = func(e *env) val { return castAt(a(e), typ, at) }
+			if typ == "regclass" {
+				l = func(e *env) val { return p.w.regclass(a(e)) }
+			}
 		} else if p.op("[") != "" {
-			p.items()
+			p.list()
 			p.need(tokOp, "]")
 			l = opaque
 		} else {
@@ -676,6 +1126,7 @@ func (p *parser) unary() expr {
 	return func(e *env) val {
 		v := cast(l(e), "integer")
 		v.n *= sign
+		v.s = ""
 		return v
 	}
 }
@@ -685,7 +1136,7 @@ func (p *parser) typeName() string {
 	name := p.name()
 	p.word("precision", "varying")
 	if p.op("(") != "" {
-		p.items()
+		p.list()
 		p.need(tokOp, ")")
 	}
 	return name
@@ -716,10 +1167,18 @@ func (p *parser) primary() expr {
 		return opaque
 	case p.op("(") != "":
 		if t := p.peek(); t.kind == tokWord && t.text == "select" {
-			value, _ := p.subselect()
-			return value
+			s, several := p.subselect(true)
+			if !several {
+				return s.value
+			}
+			return func(e *env) val {
+				if !s.exists(e).b {
+					return val{}
+				}
+				panic(errSeveralRows)
+			}
 		}
-		items := p.items()
+		items := p.list()
 		p.need(tokOp, ")")
 		if len(items) > 1 {
 			return opaque
@@ -743,16 +1202,31 @@ func (p *parser) primary() expr {
 		p.need(tokWord, "as")
 		typ := p.typeName()
 		p.need(tokOp, ")")
-		return func(e *env) val { return cast(a(e), typ) }
+		return func(e *env) val { return castAt(a(e), typ, t.start) }
 	case "exists":
 		p.need(tokOp, "(")
-		_, exists := p.subselect()
-		return exists
+		s, _ := p.subselect(false)
+		return s.exists
 	case "array":
+		if p.op("(") != "" {
+			s, several := p.subselect(true)
+			if several {
+				return opaque
+			}
+			return func(e *env) val { return p.array(s.column(e)) }
+		}
 		p.need(tokOp, "[")
-		p.items()
+		items := p.list()
 		p.need(tokOp, "]")
-		return opaque
+		return func(e *env) val {
+			cells := make([]val, len(items))
+			for i, item := range items {
+				if cells[i] = item(e); cells[i].kind == valOpaque {
+					return cells[i]
+				}
+			}
+			return p.array(cells)
+		}
 	case "date", "time", "timestamp", "timestamptz", "interval":
 		if p.peek().kind == tokString {
 			p.i++
@@ -771,15 +1245,23 @@ func (p *parser) primary() expr {
 		p.name()
 		p.need(tokWord, "from")
 	}
+	total := aggregate{name: name, at: t.start}
 	for p.op(")") == "" {
-		p.word("distinct", "both", "leading", "trailing")
+		if p.word("distinct", "both", "leading", "trailing") == "distinct" {
+			total.distinct = true
+		}
 		switch {
 		case p.op("*") != "":
-			args = append(args, opaque)
+			if name != "count" {
+				args = append(args, opaque)
+			}
 		case name == "position": // position(a IN b): not a test for membership
 			args = append(args, p.concat())
 		default:
 			args = append(args, p.or())
+		}
+		if p.word("order") != "" {
+			total.order = p.orderBy(p.or)
 		}
 		// SUBSTRING(x FROM 1 FOR 1) is the comma form in other words.
 		if p.op(",") == "" && p.word("from", "for", "in") == "" && p.peek().text != ")" {
@@ -789,35 +1271,100 @@ func (p *parser) primary() expr {
 	if name == "char" { // a type name here, not a function as in other databases
 		p.unexpected()
 	}
+	if p.where && slices.Contains(setFunctions, name) {
+		p.later(sqlError{"set-returning functions are not allowed in WHERE", t.start, ""})
+	}
 	if !slices.Contains(immutable, name) {
 		p.after(once)
 	}
-	return p.w.function(name, args, t.start)
+	if slices.Contains(aggregates, name) {
+		p.total, p.members = true, p.members || args != nil
+		total.args = args
+		return func(e *env) val {
+			if !e.grouped {
+				return val{kind: valOpaque}
+			}
+			return total.over(p, e)
+		}
+	}
+	p.total = p.total || slices.Contains(otherAggregates, name)
+	return p.function(name, args, t.start)
 }
 
-// identifier is a name without parentheses. Rows are not looked at, so apart from
-// the status a column only knows whether it is null.
+// setFunctions return several rows.
+var setFunctions = list("generate_series,json_array_elements,json_array_elements_text,json_each,jsonb_array_elements," +
+	"jsonb_array_elements_text,jsonb_each,pg_ls_dir,regexp_matches,regexp_split_to_table,string_to_table,unnest")
+
+// otherAggregates are totals with a value nobody can read.
+var otherAggregates = list("bool_and,bool_or,every,json_object_agg,jsonb_object_agg,xmlagg")
+
+// identifier is a name without parentheses.
 func (p *parser) identifier(table, name string, at int) expr {
 	switch name {
-	case "current_user", "session_user", "user", "current_role", "current_schema", "current_catalog":
+	case "current_user", "session_user", "user", "current_role", "current_schema", "current_catalog",
+		"current_date", "current_timestamp", "localtimestamp":
 		p.after(once)
-		return p.w.function(name, nil, at)
-	case "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp":
+		return p.function(name, nil, at)
+	case "current_time", "localtime":
 		return opaque
 	}
 	p.after(perRow)
+	unknown := sqlError{`column "` + clip(name, 60) + `" does not exist`, at, ""}
+	view := p.scope.view
 	switch {
-	case p.anyName:
-	case table != "" && table != p.w.noun:
-		p.later(sqlError{"UndefinedTable", `missing FROM-clause entry for table "` + clip(table, 60) + `"`, at, ""})
-	case !slices.Contains(sqlColumns, name) && !slices.Contains(sqlHidden, name):
-		p.later(sqlError{"UndefinedColumn", `column "` + clip(name, 60) + `" does not exist`, at, ""})
-	case name == "status":
-		return func(e *env) val { return str(e.status) }
-	case name == "deleted_at": // the query selects rows where it is null
-		return func(*env) val { return val{} }
+	case p.scope.names != nil && !slices.Contains(p.scope.names, name):
+		p.later(unknown)
+	case p.scope.any:
+	case p.scope.parts != nil:
+		return p.joinedColumn(table, name, at)
+	case table != "" && table != p.relation() && (view != nil || table != p.w.noun):
+		p.later(sqlError{`missing FROM-clause entry for table "` + clip(table, 60) + `"`, at, ""})
+	case view != nil && slices.Contains(view.columns, name):
+		return cell(slices.Index(view.columns, name))
+	case view == nil && slices.Contains(columnNames, name):
+		return tableColumn(name)
+	case table == "" && name == p.relation():
+		return p.wholeRow()
+	case view != nil:
+		unknown.hint = similar(name, p.relation(), view.columns)
+		p.later(unknown)
+	default:
+		if !p.scope.own { // inside, the outer table has the same candidates: too many for a hint
+			unknown.hint = similar(name, p.w.noun, columnNames)
+		}
+		p.later(unknown)
 	}
 	return opaque
+}
+
+// joinedColumn is a column of one of the relations that are joined.
+func (p *parser) joinedColumn(table, name string, at int) expr {
+	part := p.scope.parts[table]
+	if table != "" && part == "" {
+		p.later(sqlError{`missing FROM-clause entry for table "` + clip(table, 60) + `"`, at, ""})
+		return opaque
+	}
+	found := -1
+	for i, column := range p.scope.view.columns {
+		relation, column, _ := strings.Cut(column, ".")
+		if column != name || part != "" && part != relation {
+			continue
+		}
+		if found >= 0 {
+			p.later(sqlError{`column reference "` + name + `" is ambiguous`, at, ""})
+			return opaque
+		}
+		found = i
+	}
+	if found < 0 {
+		column := `"` + clip(name, 60) + `"`
+		if table != "" {
+			column = clip(table+"."+name, 120)
+		}
+		p.later(sqlError{"column " + column + " does not exist", at, ""})
+		return opaque
+	}
+	return cell(found)
 }
 
 // caseWhen parses the rest of a CASE expression. Only the chosen branch is evaluated.
@@ -859,52 +1406,22 @@ func (p *parser) caseWhen() expr {
 	}
 }
 
-// subselect parses a SELECT up to and including the closing parenthesis. value is its
-// first column; exists is whether it returns a row.
-func (p *parser) subselect() (value, exists expr) {
+// subselect parses a SELECT up to and including the closing parenthesis. single says
+// that it may only have one column; several is whether others are added by UNION.
+func (p *parser) subselect(single bool) (s *selection, several bool) {
 	at := p.peek().start - 1
 	p.need(tokWord, "select")
 	p.after(once)
-	defer p.scope()()
-	items := p.items()
-	if len(items) > 1 {
-		p.later(sqlError{"SyntaxError", "subquery must return only one column", at, ""})
+	s = p.selection(true)
+	if single && len(s.items) > 1 {
+		p.later(sqlError{"subquery must return only one column", at, ""})
 	}
-	scan := p.from()
-	where := func(*env) val { return val{kind: valBool, b: true} }
-	if p.word("where") != "" {
-		where = p.or()
-	}
-	saved := *p
-	p.clauses()
-	p.limit, p.offset = saved.limit, saved.offset
-	several := false
 	for p.word("union") != "" {
 		p.word("all")
 		p.need(tokWord, "select")
-		p.items()
-		p.from()
-		if p.word("where") != "" {
-			p.or()
-		}
+		p.selection(true)
 		several = true
 	}
 	p.need(tokOp, ")")
-	exists = func(e *env) val {
-		if scan != nil {
-			scan(e)
-		}
-		return val{kind: valBool, b: truth(where(e), "WHERE", -1).b}
-	}
-	return func(e *env) val {
-		if !exists(e).b {
-			return val{}
-		}
-		if several {
-			panic(sqlError{"CardinalityViolation", "more than one row returned by a subquery used as an expression", -1, ""})
-		}
-		v := items[0](e)
-		v.pos = 0 // a result column has a type
-		return v
-	}, exists
+	return s, several
 }

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Arastaci/botnip/internal/mark"
@@ -44,6 +45,7 @@ type World struct {
 	codecs   []int // order in which share encodings are used
 	baseYear int   // newest archive
 	flats    []*Flat
+	scanning sync.Mutex // held while an injected query reads rows
 }
 
 // Each profile decision has its own PRF input, so adding one never changes another.

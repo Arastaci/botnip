@@ -299,43 +299,37 @@ func (c *call) list() {
 			return
 		}
 	}
-	res := sqlResult{rows: matchAll, limit: -1}
+	t := c.w.table(c.SID, c.q.Now)
+	var res sqlResult
 	if status, ok := c.query["status"]; ok {
 		if strings.Contains(status[0], "'") {
 			c.Stage = 4
 		}
-		res = c.w.filter(status[0])
+		res = t.filter(status[0], from, limit)
+	} else {
+		res = t.all(matchAll, from, limit)
 	}
 	c.Delay = res.sleep
 	if res.err != "" {
 		c.fail(http.StatusInternalServerError, "database_error", res.err)
 		return
 	}
-	rows, next := c.w.list(c.SID, res.rows, from, limit, c.q.Now)
-	total := c.w.count(c.SID, res.rows)
-	data := make([]object, 0, len(rows)+1)
-	if res.union != nil && from == 0 {
-		row := object{}
-		for i, v := range res.union {
-			row = append(row, sqlColumns[i], v.any())
+	data := make([]object, 0, len(res.union)+len(res.rows))
+	for _, row := range res.union {
+		o := object{}
+		for i, v := range row {
+			o = append(o, sqlColumns[i], v.any())
 		}
-		data = append(data, row)
-		total++
+		data = append(data, o)
 	}
-	for _, r := range rows {
-		data = append(data, object{"id", r.id, "name", r.name, "email", r.email, "country", r.country, "city", r.city, "status", r.status, "tier", r.tier})
-	}
-	if res.limit >= 0 || res.offset > 0 {
-		data, next = data[min(res.offset, len(data)):], 0
-		if res.limit >= 0 {
-			data = data[:min(res.limit, len(data))]
-		}
+	for _, r := range res.rows {
+		data = append(data, object{"id", &r.id, "name", &r.name, "email", &r.email, "country", &r.country, "city", &r.city, "status", &r.status, "tier", &r.tier})
 	}
 	var cursor any
-	if next != 0 {
-		cursor = c.w.Keys.Code(mark.Mark{SID: c.SID, Val: next, Kind: mark.Cursor})
+	if res.more {
+		cursor = c.w.Keys.Code(mark.Mark{SID: c.SID, Val: res.next, Kind: mark.Cursor})
 	}
-	c.send(http.StatusOK, object{"data", data, "total", total, "as_of", monthStart(c.q.Now), "next_cursor", cursor})
+	c.send(http.StatusOK, object{"data", data, "total", res.total, "as_of", monthStart(c.q.Now), "next_cursor", cursor})
 }
 
 func (c *call) detail() {
@@ -344,7 +338,7 @@ func (c *call) detail() {
 		c.fail(http.StatusNotFound, "not_found", c.w.one+" not found")
 		return
 	}
-	r := c.w.record(c.SID, i, c.q.Now)
+	r := c.w.record(c.SID, i, c.w.dealer(c.SID)(i), c.q.Now)
 	var notes any
 	if r.notes != "" {
 		notes = r.notes
@@ -505,8 +499,10 @@ func (w *World) archive(sid uint32, j job) []byte {
 		header[i] = w.key(header[i])
 	}
 	out.Write(header)
+	status := w.dealer(sid)
 	for row := range uint32(archiveRows) {
-		r := w.record(sid, archiveIndex(j.g(), row), j.start)
+		i := archiveIndex(j.g(), row)
+		r := w.record(sid, i, status(i), j.start)
 		login := ""
 		if !r.login.IsZero() {
 			login = r.login.Format(time.RFC3339)
