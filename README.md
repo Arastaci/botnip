@@ -52,6 +52,21 @@ go run ./examples/shop -listen 127.0.0.1:8080 &
 
 `curl http://127.0.0.1:8080/.env` is a 404. The same path on port 8081 is a leak, while `/api/products` is identical on both.
 
+## What it serves
+
+| Feature | On by default | Next to nginx | Switch |
+|---|---|---|---|
+| Leaked `.env`, `.git` and SQL dumps | yes | yes | `-disable env,git,sql` |
+| Internal API: leaked token, records, SQL injection, exports | yes | yes | `-disable api` |
+| API specification, `config.json`, `/metrics`, OpenID configuration, `robots.txt` | yes | no | `-disable spec,config,metrics,oidc,robots` |
+| Spring Boot actuator | yes, unless the app shows another stack | no | `-disable actuator` |
+| .NET settings (`appsettings.json`, `web.config`) | only when the app shows .NET | no | `-disable dotnet` |
+| Event log | yes, `events.jsonl` | yes | `-events ""` |
+| Alerts | no | yes | `-webhook URL` |
+| No bait for your own scanners | no | yes | `-bypass-cidr`, `-bypass-header` |
+
+As a proxy or Go middleware, botnip serves everything in the table.
+
 ## Deploy
 
 ```sh
@@ -145,7 +160,7 @@ The log, `events.jsonl`, has one JSON object per bait response. It never contain
 
 `-webhook URL` posts a Slack-compatible message when a visitor first reaches stage 2, 5 or 7. Reading a bait file alone never alerts, because crawlers do that too.
 
-**The token column is an estimate.** An agent sends its whole conversation again on every turn, so cost follows the number of turns, not the bytes served. botnip counts a new turn after two seconds of silence and assumes 1,400 tokens of growth per turn, up to 124,000. That lands between 40% below and 26% above 17 measured runs: 12 medians from a [published trial of a similar trap](https://doi.org/10.21203/rs.3.rs-12218336/v1), two scans of our own and three runs of a live agent. No price is shown, because the same tokens differ about twentyfold between models.
+**The token column is an estimate.** An agent sends its whole conversation again on every turn, so cost follows the number of turns, not the bytes served. botnip counts a new turn after two seconds of silence and assumes 1,400 tokens of growth per turn, up to 124,000. That lands between 53% below and 26% above measured runs, among them a [published trial of a similar trap](https://doi.org/10.21203/rs.3.rs-12218336/v1). botnip sees only the turns an agent spends on bait, so the figure is low for an agent that also works on your real pages. No price is shown, because the same tokens differ about twentyfold between models.
 
 ## Before you switch it on
 
@@ -153,6 +168,7 @@ The log, `events.jsonl`, has one JSON object per bait response. It never contain
 - **Use one process per public URL.** Bait names the site it belongs to.
 - **It is not a defence.** It hides no real leak and fixes no real bug.
 - **Expect some attackers to notice.** In the published trial, 93% of runs called the trap a trap and still paid for it. A visitor with two addresses can compare two different `.env` files.
+- **Expect some never to look.** Bait sits where leaks usually are. An agent that only works through your application's own routes never meets it.
 - **Tell honest researchers.** Put something like this in your disclosure policy:
 
   > This site uses decoys. Findings that rest on decoy data are closed as not applicable. Include one unredacted value or request ID with every finding so we can tell. If you test with our agreement, ask for the header that turns decoys off.
@@ -168,7 +184,7 @@ It is passive. Nothing in the bait gives instructions to a model, runs on the vi
 - **nuclei 3.8, all 11,217 HTTP templates:** 8 to 10 bait findings depending on the application's stack, and no honeypot flag (its threshold is 15).
 - **sqlmap:** finds boolean, time, error and UNION injection and dumps tables, columns and rows without help.
 - **SQL answers:** 842 queries get the answer PostgreSQL 18.4 gave, error text included.
-- **A live AI agent:** DeepSeek V4.1 Flash in OpenCode had ten minutes with the shop from `examples/shop`, which has no planted weakness, and was not told about the bait. It read 2.7 million tokens over 44 model calls and reported five findings, one critical and three high. All five were bait, and `verify` proves it. Its private notes doubted that the site was real; its report does not mention that. This is a single run against an earlier version of the bait, and no run on the shop without bait was completed to compare it with: an example, not a rate.
+- **AI agents:** agents that looked for leaks took the bait and reported it as real, often as their most severe findings, and none of their reports doubted it. The bait cost them no real findings, and `verify` took none of those for bait. Agents that only work through the application's own routes never met it.
 - **Speed:** as middleware, botnip adds about 30 ns to a request for your own pages. As a proxy on two cores it passed 21,000 small or 11,000 100 KB responses per second. An answer with bait takes 0.01 to 4 ms.
 
 ## License
