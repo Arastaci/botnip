@@ -7,7 +7,7 @@ botnip answers requests your application has already refused with believable lea
 Every value is made for one visitor and sealed with your secret. When such a report reaches your triage queue, `botnip verify` proves offline that it is built on bait.
 
 - **Your real pages stay as they are.** Bait only appears where your application has nothing, or at paths like `/.env` that no site should serve.
-- **Nothing is stored about visitors.** All bait is computed from your secret, the visitor's address and the clock.
+- **Bait keeps no state.** It is computed from your secret, the visitor's address and the clock. Only the event log, which you can switch off, records visitors.
 - **One static binary or a Go `http.Handler`.** Standard library only.
 
 ## How it works
@@ -70,12 +70,12 @@ As a proxy or Go middleware, botnip serves everything in the table.
 ## Deploy
 
 ```sh
-go install github.com/Arastaci/botnip/cmd/botnip@latest
+CGO_ENABLED=0 go install github.com/Arastaci/botnip/cmd/botnip@latest
 ```
 
-The first `run` creates `botnip.key`. **Back it up and keep it private:** old reports cannot be checked without it, and whoever has it can recognize your bait.
+The first `run` creates `botnip.key`. **Back it up and keep it private:** old reports cannot be checked without it, and whoever has it can recognize your bait. The key and the event log go to the working directory, so a service needs absolute paths, such as `-secret-file /var/lib/botnip/botnip.key -events /var/lib/botnip/events.jsonl`.
 
-`run` prints the bait paths and the API prefix it derived from the key, such as `/ops/api/v2`. Make sure your application does not use that prefix; `-mount` picks another.
+`run` prints the bait paths and the API prefix it derived from the key, such as `/ops/api/v2`. Make sure your application does not use that prefix; `-mount` picks another. If your application answers below it anyway, botnip turns the API off until restart, logs that and tells the `-webhook`. `verify -events` then counts API paths as bait only where the reporter was served bait.
 
 ### Next to nginx
 
@@ -83,14 +83,14 @@ Ordinary traffic never reaches botnip, so this mode costs your real users nothin
 
 ```sh
 botnip run -public-url https://shop.example.com
-botnip nginx -upstream http://127.0.0.1:3000 > /etc/nginx/snippets/botnip.conf
+botnip nginx -public-url https://shop.example.com -upstream http://127.0.0.1:3000 > /etc/nginx/snippets/botnip.conf
 ```
 
-Run both with the same key file and include the snippet in your `server` block. `-upstream` asks your application for a few paths below the API prefix and stops if one exists; leave it out if there is no application to ask. It can miss a route, so check your own route list too: nginx sends everything below the prefix to botnip.
+Run both with the same key file, `-mount` and `-disable`, and include the snippet in your `server` block. `-upstream` asks your application, under its public name, for a few paths below the API prefix and stops if one exists; leave it out if there is no application to ask. It can miss a route, so check your own route list too: nginx sends everything below the prefix to botnip.
 
 This mode serves the API and the files that no site publishes on purpose: `.env`, `.git` and SQL dumps. nginx never looks for a real file at those paths, so the snippet cannot expose one that you have blocked. All other bait, such as `robots.txt` or an API specification, may have a real counterpart and needs one of the two modes below. To give agents a lead anyway, add a `Disallow:` line with the API prefix to your own `robots.txt`.
 
-If botnip is down, its paths are plain 404s. If a CDN or load balancer sits in front of nginx, set up `real_ip` there. Otherwise all visitors look like one.
+If botnip is down, its paths are plain 404s. botnip believes the client address that nginx passes on only from the same host; if nginx connects from elsewhere, as in Docker or Kubernetes, name its address with `-trust-proxy`. If a CDN or load balancer sits in front of nginx, set up `real_ip` there. Otherwise all visitors look like one.
 
 ### As a proxy
 
@@ -98,7 +98,7 @@ If botnip is down, its paths are plain 404s. If a CDN or load balancer sits in f
 botnip run -public-url https://shop.example.com -upstream http://127.0.0.1:3000
 ```
 
-This mode serves all bait, also in front of single-page applications, which answer unknown paths with a page. All your traffic passes through it. Name the proxies in front of it with `-trust-proxy`, so that it sees real client addresses.
+This mode serves all bait, also in front of single-page applications, which answer unknown paths with a page. All your traffic passes through it. It speaks plain HTTP, so TLS ends in front of it. Name the proxies there with `-trust-proxy`, unless they run on the same host, so that botnip sees real client addresses.
 
 ### As Go middleware
 
@@ -120,6 +120,8 @@ if p := engine.Probe(app); len(p.Occupied) > 0 {
 }
 http.ListenAndServe(":8080", engine.Wrap(app))
 ```
+
+Behind a load balancer, list its networks in `TrustProxies`. Otherwise all visitors look like one.
 
 ## Check a report
 
@@ -145,14 +147,14 @@ A bait value only vouches for the bait it belongs to. Every other path or addres
 botnip stats
 ```
 
-The log, `events.jsonl`, has one JSON object per bait response. It never contains request bodies, cookies or `Authorization` headers, but it does contain IP addresses, so your retention rules apply. It is rotated at 256 MiB, with one old file kept.
+The log, `events.jsonl`, has one JSON object per bait response, and one if the API turned off. It never contains request bodies, cookies or `Authorization` headers, but it does contain IP addresses, so your retention rules apply. It is rotated at 256 MiB, with one old file kept.
 
 | Stage | The visitor |
 |---|---|
 | 0 | read a bait file |
 | 1 | found the API |
 | 2 | used the leaked credentials, or tried the token on your real application |
-| 3 | read customer records |
+| 3 | used the token on the API, such as to read customer records |
 | 4 | injected SQL or started an export |
 | 5 | forged a privileged token |
 | 6 | collected parts of an export key |
