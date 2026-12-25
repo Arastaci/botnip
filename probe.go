@@ -22,13 +22,7 @@ type Probe struct {
 // Probe asks app for a random path and for each entrance of the bait API. Call it
 // before serving: bait must not share its mount with real routes.
 func (e *Engine) Probe(app http.Handler) Probe {
-	scheme, _, _ := strings.Cut(e.world.Base(), "://")
-	r := &http.Request{
-		Method: http.MethodGet, URL: &url.URL{Path: "/"}, Host: e.world.Host, RemoteAddr: "127.0.0.1:1",
-		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Body: http.NoBody,
-		// Not the project's name: applications turn away agents that have "bot" in it.
-		Header: http.Header{"User-Agent": {"Mozilla/5.0"}, "Accept": {"*/*"}, "X-Forwarded-Proto": {scheme}},
-	}
+	r := e.plainGet()
 	unknown := get(app, r, randomPath())
 	p := Probe{Unknown: unknown.status, Fallback: unknown.page() != nil}
 	p.Fires = p.Fallback || e.refusal(nil, p.Unknown) && p.Unknown != http.StatusMethodNotAllowed
@@ -45,14 +39,26 @@ func (e *Engine) Probe(app http.Handler) Probe {
 			continue
 		}
 		res := get(app, r, route.Path)
-		if e.refusal(nil, res.status) || failing(res.status) {
+		// 405 is no refusal here: something answers at this path, only not to GET.
+		if res.status != http.StatusMethodNotAllowed && e.refusal(nil, res.status) || failing(res.status) {
 			continue
 		}
-		if c := spa.compare(app, r, res.page()); c == noPage || c == pageDiffers {
+		if c := spa.compare(app, r, res.page(), false); c == noPage || c == pageDiffers {
 			p.Occupied = append(p.Occupied, route.Path)
 		}
 	}
 	return p
+}
+
+// plainGet is a request without anything that identifies a visitor.
+func (e *Engine) plainGet() *http.Request {
+	scheme, _, _ := strings.Cut(e.world.Base(), "://")
+	return &http.Request{
+		Method: http.MethodGet, URL: &url.URL{Path: "/"}, Host: e.world.Host, RemoteAddr: "127.0.0.1:1",
+		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Body: http.NoBody,
+		// Not the project's name: applications turn away agents that have "bot" in it.
+		Header: http.Header{"User-Agent": {"Mozilla/5.0"}, "Accept": {"*/*"}, "X-Forwarded-Proto": {scheme}},
+	}
 }
 
 // randomPath returns a path no application has.

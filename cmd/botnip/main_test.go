@@ -145,6 +145,9 @@ func TestInspect(t *testing.T) {
 		"collision": {fail: "/ops/api/v2/users", app: func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(map[bool]int{true: 403, false: 404}[r.URL.Path == "/ops/api/v2/users"])
 		}},
+		"route for POST only": {fail: "/ops/api/v2/auth/token", app: func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(map[bool]int{true: 405, false: 404}[r.URL.Path == "/ops/api/v2/auth/token"])
+		}},
 		"collision in an spa": {fail: "/ops/api/v2/vault", app: func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/ops/api/v2/vault" {
 				page := "{}"

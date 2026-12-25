@@ -138,7 +138,7 @@ func (t *takeover) refused() bool {
 		t.WriteHeader(http.StatusOK)
 	}
 	if t.state == holding {
-		if t.page = t.h.spa.compare(t.h.next, t.r, t.held); t.page == pageMatches && !suppressed(t.flat, t.Header()) {
+		if t.page = t.h.spa.compare(t.h.next, t.r, t.held, t.flat == nil); t.page == pageMatches && !suppressed(t.flat, t.Header()) {
 			t.take()
 		} else {
 			t.pass()
@@ -212,27 +212,33 @@ type fallbackCache struct {
 }
 
 // compare tells whether body is that page. It asks the application for a random path
-// to learn the page, at most once a minute, and again next time if that fails.
-func (c *fallbackCache) compare(app http.Handler, r *http.Request, body []byte) comparison {
+// to learn the page, at most once a minute, and again next time if that fails. With sure,
+// it also asks again before it says that the page differs: the remembered one may be
+// another visitor's, or an older version.
+func (c *fallbackCache) compare(app http.Handler, r *http.Request, body []byte, sure bool) comparison {
 	if !isHTML(body) {
 		return noPage
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.at.IsZero() || time.Since(c.at) >= time.Minute {
-		unknown := get(app, r, randomPath())
-		if failing(unknown.status) {
-			return undecided
+	for ask := c.at.IsZero() || time.Since(c.at) >= time.Minute; ; ask = true {
+		if ask {
+			unknown := get(app, r, randomPath())
+			if failing(unknown.status) {
+				return undecided
+			}
+			page := unknown.page()
+			c.ok, c.title, c.size = page != nil, title(page), len(page)
+			c.at = time.Now()
 		}
-		page := unknown.page()
-		c.ok, c.title, c.size = page != nil, title(page), len(page)
-		c.at = time.Now()
+		// 2%, plus room for small pages that repeat the requested path.
+		if c.ok && title(body) == c.title && max(len(body)-c.size, c.size-len(body)) <= c.size/50+64 {
+			return pageMatches
+		}
+		if ask || !sure {
+			return pageDiffers
+		}
 	}
-	// 2%, plus room for small pages that repeat the requested path.
-	if c.ok && title(body) == c.title && max(len(body)-c.size, c.size-len(body)) <= c.size/50+64 {
-		return pageMatches
-	}
-	return pageDiffers
 }
 
 // trimPage skips the white space and byte order mark that may precede a page.

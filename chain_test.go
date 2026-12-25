@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -689,6 +690,89 @@ func TestCollisionNeedsEvidence(t *testing.T) {
 	a.want(a.do("GET", a.api+"/vault", a.forge("nobody"), ""), 403, "")
 	a.want(a.do("POST", a.api+"/auth/token", "", "grant_type=client_credentials", "Authorization",
 		"Basic "+base64.StdEncoding.EncodeToString([]byte(a.id+":"+a.secret))), 200, "access_token")
+}
+
+// A login filter may cover only a prefix that the mount is in. It refuses credentials it
+// does not know before the application looks at the path, so that is no route either.
+func TestPrefixFilterIsNoRoute(t *testing.T) {
+	const mount = "/ops/api/v2"
+	refuses := func(header string, page bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/ops/") && r.Header.Get(header) != "":
+				w.WriteHeader(401)
+			case page:
+				w.Header().Set("Content-Type", "text/html")
+				io.WriteString(w, spaPage(r.URL.Path))
+			default:
+				w.WriteHeader(404)
+			}
+		}
+	}
+	route := func(method string, anonymous int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path != mount+"/vault":
+				w.WriteHeader(404)
+			case r.Method != method:
+				w.WriteHeader(405)
+			case r.Header.Get("Authorization") == "":
+				w.WriteHeader(anonymous)
+			default:
+				w.WriteHeader(401)
+			}
+		}
+	}
+	for name, c := range map[string]struct {
+		app           http.HandlerFunc
+		method        string
+		header, value string
+		off           bool
+	}{
+		"token":                      {refuses("Authorization", false), "GET", "Authorization", "Bearer x", false},
+		"cookie":                     {refuses("Cookie", false), "GET", "Cookie", "session=old", false},
+		"API key":                    {refuses("X-Api-Key", false), "GET", "X-Api-Key", "x", false},
+		"token, in a SPA":            {refuses("Authorization", true), "GET", "Authorization", "Bearer x", false},
+		"route with login":           {route("GET", 401), "GET", "Authorization", "Bearer x", true},
+		"route, login only optional": {route("GET", 200), "GET", "Authorization", "Bearer x", true},
+		"POST route":                 {route("POST", 401), "POST", "Authorization", "Bearer x", true},
+	} {
+		e := newEngine(t, Options{Mount: mount})
+		fetch(t, c.method, serve(t, e.Wrap(c.app))+mount+"/vault", c.header, c.value)
+		if off := e.apiOff.Load(); off != c.off {
+			t.Errorf("%s: API off %v, want %v", name, off, c.off)
+		}
+	}
+}
+
+// The remembered page may be another visitor's, or an older version.
+func TestFallbackThatVariesIsNoRoute(t *testing.T) {
+	const mount = "/ops/api/v2"
+	for name, header := range map[string][]string{
+		"language": {"Accept-Language", "tr"}, "signed in": {"Cookie", "session=1"}, "new version": nil,
+	} {
+		var updated atomic.Bool
+		e := newEngine(t, Options{Mount: mount})
+		base := serve(t, e.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			title, menu := "Shop", ""
+			if r.Header.Get("Accept-Language") == "tr" {
+				title = "Mağaza"
+			}
+			if r.Header.Get("Cookie") != "" {
+				menu = strings.Repeat("<li>menu</li>", 40)
+			}
+			if updated.Load() {
+				title = "Shop 2.0"
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			io.WriteString(w, "<!doctype html><title>"+title+"</title>"+menu)
+		})))
+		fetch(t, "GET", base+mount+"/vault")
+		updated.Store(header == nil)
+		if res := fetch(t, "GET", base+mount+"/vault", header...); e.apiOff.Load() || !res.isBait(e) {
+			t.Errorf("%s: API off %v, bait %v", name, e.apiOff.Load(), res.isBait(e))
+		}
+	}
 }
 
 func TestCollisionTurnsTheAPIOff(t *testing.T) {

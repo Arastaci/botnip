@@ -71,7 +71,7 @@ botnip run -public-url https://shop.example.com
 botnip nginx -upstream http://127.0.0.1:3000 > /etc/nginx/snippets/botnip.conf
 ```
 
-Run both with the same key file and include the snippet in your `server` block. `-upstream` only checks that your application does not use the API prefix; leave it out if there is no application to ask.
+Run both with the same key file and include the snippet in your `server` block. `-upstream` asks your application for a few paths below the API prefix and stops if one exists; leave it out if there is no application to ask. It can miss a route, so check your own route list too: nginx sends everything below the prefix to botnip.
 
 This mode serves the API and the files that no site publishes on purpose: `.env`, `.git` and SQL dumps. nginx never looks for a real file at those paths, so the snippet cannot expose one that you have blocked. All other bait, such as `robots.txt` or an API specification, may have a real counterpart and needs one of the two modes below. To give agents a lead anyway, add a `Disallow:` line with the API prefix to your own `robots.txt`.
 

@@ -242,6 +242,9 @@ func (h *handler) collision(t *takeover) {
 		if other := get(h.next, t.r, randomPath()); failing(other.status) || other.status == s && other.page() == nil {
 			return
 		}
+		if s == http.StatusUnauthorized && h.nothingAt(t.r.URL.Path) {
+			return // a login filter that covers this prefix does not know the visitor's credentials
+		}
 	default:
 		return
 	}
@@ -249,6 +252,15 @@ func (h *handler) collision(t *takeover) {
 		slog.Warn("botnip: the application answers below the bait mount; API bait is off until restart, choose another mount",
 			"mount", h.world.Mount, "path", t.r.URL.Path, "status", t.status)
 	}
+}
+
+// nothingAt reports whether the application has nothing to GET at path for a visitor
+// without credentials. 405 is not nothing: there is a route for another method.
+func (h *handler) nothingAt(path string) bool {
+	r := h.plainGet()
+	res := get(h.next, r, path)
+	return failing(res.status) || res.status != http.StatusMethodNotAllowed && slices.Contains(h.miss, res.status) ||
+		h.spa.compare(h.next, r, res.page(), true) == pageMatches
 }
 
 // failing reports whether status says nothing about the path asked for.
