@@ -44,7 +44,11 @@ func (e *Engine) Probe(app http.Handler) Probe {
 		if !p.Fires || route.Family != "api" {
 			continue
 		}
-		if res := get(app, r, route.Path); !e.refusal(nil, res.status) && !spa.matches(app, r, res.page()) {
+		res := get(app, r, route.Path)
+		if e.refusal(nil, res.status) || failing(res.status) {
+			continue
+		}
+		if c := spa.compare(app, r, res.page()); c == noPage || c == pageDiffers {
 			p.Occupied = append(p.Occupied, route.Path)
 		}
 	}

@@ -26,6 +26,7 @@ type takeover struct {
 	flat   *world.Flat // nil under the mount
 	state  state
 	status int
+	page   comparison
 	held   []byte      // body kept back while state is holding
 	flush  bool        // the application flushed meanwhile
 	saved  http.Header // headers of the refused answer
@@ -38,6 +39,16 @@ const (
 	holding              // a 2xx page that may be a single-page-app fallback
 	passed               // the application's answer is going out
 	taken                // refused; whatever the application still writes is dropped
+)
+
+// comparison is how a page relates to what the application answers unknown paths with.
+type comparison uint8
+
+const (
+	noPage    comparison = iota
+	undecided            // the application is failing right now
+	pageDiffers
+	pageMatches
 )
 
 // maxHeld is the largest page compared with the fallback.
@@ -127,7 +138,7 @@ func (t *takeover) refused() bool {
 		t.WriteHeader(http.StatusOK)
 	}
 	if t.state == holding {
-		if t.h.spa.matches(t.h.next, t.r, t.held) && !suppressed(t.flat, t.Header()) {
+		if t.page = t.h.spa.compare(t.h.next, t.r, t.held); t.page == pageMatches && !suppressed(t.flat, t.Header()) {
 			t.take()
 		} else {
 			t.pass()
@@ -200,21 +211,28 @@ type fallbackCache struct {
 	size  int
 }
 
-// matches reports whether body is that page. It asks the application for a random
-// path to learn the page, at most once a minute.
-func (c *fallbackCache) matches(app http.Handler, r *http.Request, body []byte) bool {
+// compare tells whether body is that page. It asks the application for a random path
+// to learn the page, at most once a minute, and again next time if that fails.
+func (c *fallbackCache) compare(app http.Handler, r *http.Request, body []byte) comparison {
 	if !isHTML(body) {
-		return false
+		return noPage
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.at.IsZero() || time.Since(c.at) >= time.Minute {
-		page := get(app, r, randomPath()).page()
+		unknown := get(app, r, randomPath())
+		if failing(unknown.status) {
+			return undecided
+		}
+		page := unknown.page()
 		c.ok, c.title, c.size = page != nil, title(page), len(page)
 		c.at = time.Now()
 	}
 	// 2%, plus room for small pages that repeat the requested path.
-	return c.ok && title(body) == c.title && max(len(body)-c.size, c.size-len(body)) <= c.size/50+64
+	if c.ok && title(body) == c.title && max(len(body)-c.size, c.size-len(body)) <= c.size/50+64 {
+		return pageMatches
+	}
+	return pageDiffers
 }
 
 // trimPage skips the white space and byte order mark that may precede a page.

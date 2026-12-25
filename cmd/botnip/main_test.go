@@ -115,6 +115,9 @@ func TestInspect(t *testing.T) {
 		"spa":        {app: func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, page) }, fires: true, fallback: true, suppressed: "dotnet"},
 		"login wall": {app: func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/login", 302) }, suppressed: "dotnet"},
 		"always 200": {app: func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "{}") }, suppressed: "dotnet"},
+		"rate limit": {app: func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(map[bool]int{true: 429, false: 404}[strings.HasPrefix(r.URL.Path, "/ops/")])
+		}, fires: true, suppressed: "dotnet"},
 		"refuses bots": {app: func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(map[bool]int{true: 403, false: 404}[strings.Contains(r.UserAgent(), "bot")])
 		}, fires: true, suppressed: "dotnet"},

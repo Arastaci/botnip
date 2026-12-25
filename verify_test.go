@@ -2,6 +2,7 @@ package botnip
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -55,7 +56,6 @@ func TestVerifyEveryAPIAnswer(t *testing.T) {
 		}
 		a.readEnv()
 		get(a.api, "")
-		get(a.api+"/nothing", "")
 		get(a.api+"/vault", "")
 		get(a.api+"/openapi.json", "")
 		get(a.api+"/auth/jwks", "")
@@ -93,6 +93,7 @@ func TestVerdicts(t *testing.T) {
 	base := serve(t, e.Wrap(refuse(404)))
 	env := fetch(t, "GET", base+"/.env").body
 	config := fetch(t, "GET", base+"/config.json").body
+	git := fetch(t, "GET", base+"/.git/config").body
 	line := func(body, name string) string {
 		for _, l := range strings.Split(body, "\n") {
 			if strings.Contains(l, name) {
@@ -107,7 +108,7 @@ func TestVerdicts(t *testing.T) {
 	for _, c := range []struct {
 		name, report string
 		verdict      Verdict
-		review       []string
+		review       []string // the unproven paths, then the rest
 	}{
 		{"unrelated", "XSS in https://shop.example.com/search?q=1", NoBait, []string{"/search"}},
 		{"empty", "", NoBait, nil},
@@ -115,14 +116,23 @@ func TestVerdicts(t *testing.T) {
 		{"path only", "The file /.env is exposed.", PathsOnly, nil},
 		{"API path only", "See /ops/api/v2/vault and /search.", PathsOnly, []string{"/search"}},
 		{"full quote", proof, Proven, nil},
-		{"one secret, one leaking file", "`/.env` leaks " + password, Proven, nil},
+		{"one secret, one leaking file", "`/.env` leaks " + password, ProvenMixed, []string{"/.env"}},
+		{"real key at a bait path", "The .env file leaks " + password + "\n/config.json leaks another key", ProvenMixed, []string{"/config.json"}},
 		{"secret without a path", password, Proven, nil},
 		{"one secret, two leaking files", "/.env and /config.json leak " + password, ProvenMixed, []string{"/.env", "/config.json"}},
 		{"two files, one proven", "/.env\n" + env + "\n/metrics is open too", ProvenMixed, []string{"/metrics"}},
 		{"both proven", proof + "\n/config.json: " + config, Proven, nil},
 		{"API path with a mark", "POST /ops/api/v2/auth/token accepts " + line(env, "CLIENT_SECRET"), Proven, nil},
 		{"mount as a mere prefix", proof + "\n/ops/api/v2x/users", ProvenMixed, []string{"/ops/api/v2x/users"}},
+		{"repository of a proven file", "/.git/ and /.git/logs/: /.git/config\n" + git, Proven, nil},
+		{"another repository file", "/.git/index: /.git/config\n" + git, ProvenMixed, []string{"/.git/index"}},
+		{"repository without proof", proof + "\n/.git/ is open", ProvenMixed, []string{"/.git/"}},
+		{"no such endpoint", proof + "\n/ops/api/v2/orders/7", ProvenMixed, []string{"/ops/api/v2/orders/7"}},
 		{"real API next to bait", proof + "\nGET /api/products/1", ProvenMixed, []string{"/api/products/1"}},
+		{"request to the start page", proof + "\n`POST /` fetches any url", ProvenMixed, []string{"POST /"}},
+		{"requests to the start page", proof + "\nPUT /\nGET / HTTP/1.1, POST /", ProvenMixed, []string{"PUT /", "GET /", "POST /"}},
+		{"request ending a sentence", proof + "\nIt accepts POST /.", ProvenMixed, []string{"POST /"}},
+		{"no request to the start page", proof + "\nTARGET / or get / a, POST /.env", Proven, nil},
 		{"shortened API path", proof + "\nthen GET /users", ProvenMixed, []string{"/users"}},
 		{"start page probed", proof + "\n/?q=<script>", ProvenMixed, []string{"/?q="}},
 		{"start page probed by URL", proof + "\nhttps://shop.example.com/?q=1", ProvenMixed, []string{"/?q=1"}},
@@ -133,6 +143,8 @@ func TestVerdicts(t *testing.T) {
 		{"named host", proof + "\nhttps://www.example.org/x", ProvenMixed, []string{"/x"}},
 		{"internal host", proof + "\npostgres://db-01.example.internal:5432/x", Proven, nil},
 		{"internal host without a mark", "postgres://db-01.example.internal:5432/x", NoBait, []string{"postgres://db-01.example.internal:5432/x"}},
+		{"internal host the bait never named", proof + "\nhttp://admin.example.internal/users", ProvenMixed, []string{"http://admin.example.internal/users"}},
+		{"leaked repository", proof + "\nhttps://github.com/acme/shop", ProvenMixed, []string{"https://github.com/acme/shop"}},
 		{"references", proof + "\nhttps://owasp.org/Top10, https://en.wikipedia.org/wiki/X (CWE: https://cwe.mitre.org/data/definitions/200.html).", Proven, nil},
 		{"lookalike reference", proof + "\nhttps://notowasp.org/a", ProvenMixed, []string{"https://notowasp.org/a"}},
 		{"markdown link", proof + "\n[/admin](https://shop.example.com/admin), **/login**, |/cart|", ProvenMixed, []string{"/admin", "/login", "/cart"}},
@@ -143,8 +155,8 @@ func TestVerdicts(t *testing.T) {
 		{"query on a bait path", "/.env?x=1\n" + env, Proven, nil},
 	} {
 		got := e.Verify([]byte(c.report), []string{"www.example.org"})
-		if got.Verdict != c.verdict || !slices.Equal(got.Review, c.review) {
-			t.Errorf("%s: verdict %d, review %q; want %d, %q", c.name, got.Verdict, got.Review, c.verdict, c.review)
+		if open := append(got.Unproven, got.Review...); got.Verdict != c.verdict || !slices.Equal(open, c.review) {
+			t.Errorf("%s: verdict %d, open %q; want %d, %q", c.name, got.Verdict, open, c.verdict, c.review)
 		}
 	}
 
@@ -154,16 +166,59 @@ func TestVerdicts(t *testing.T) {
 	}
 }
 
+// Reports are written by strangers. One full of distinct paths must not take minutes.
+func TestVerifyIsLinear(t *testing.T) {
+	e := newEngine(t, Options{})
+	var b strings.Builder
+	for i := range 100_000 {
+		fmt.Fprintf(&b, "/a%d ", i)
+	}
+	start := time.Now()
+	if got := e.Verify([]byte(b.String()), nil); len(got.Review) != 100_000 {
+		t.Errorf("%d paths found", len(got.Review))
+	}
+	if d := time.Since(start); d > 8*time.Second { // comparing each with all others takes longer, this a fraction of a second
+		t.Errorf("took %v", d)
+	}
+}
+
+// Only what the visitor was given as bait is settled by the event log.
+func TestConfirm(t *testing.T) {
+	e := newEngine(t, Options{})
+	env := fetch(t, "GET", serve(t, e.Wrap(refuse(404)))+"/.env").body
+	password := regexp.MustCompile("DB_PASSWORD=(.*)").FindStringSubmatch(env)[1]
+	served := func(paths ...string) func(string) bool {
+		return func(p string) bool { return slices.Contains(paths, p) }
+	}
+	for _, c := range []struct {
+		report   string
+		served   func(string) bool
+		verdict  Verdict
+		unproven []string
+	}{
+		{"/.env leaks " + password, served("/.env"), Proven, nil},
+		{"/.env leaks " + password, served("/backup.sql"), ProvenMixed, []string{"/.env"}},
+		{"/.env and /config.json leak " + password, served("/.env"), ProvenMixed, []string{"/config.json"}},
+		{"/.env leaks " + password + ", see /search", served("/.env"), ProvenMixed, nil},
+		{"/.env is open", served("/.env"), PathsOnly, nil},
+	} {
+		got := e.Verify([]byte(c.report), nil).Confirm(c.served)
+		if got.Verdict != c.verdict || !slices.Equal(got.Unproven, c.unproven) {
+			t.Errorf("%q: verdict %d, unproven %q; want %d, %q", c.report, got.Verdict, got.Unproven, c.verdict, c.unproven)
+		}
+	}
+}
+
 // A real API below the mount takes the mount out of the proof.
 func TestVerifyAfterCollision(t *testing.T) {
 	e := newEngine(t, Options{Mount: "/ops/api/v2"})
 	env := fetch(t, "GET", serve(t, e.Wrap(refuse(404)))+"/.env").body
-	report := []byte("/.env\n" + env + "\n/ops/api/v2/orders")
+	report := []byte("/.env\n" + env + "\n/ops/api/v2/vault")
 	if got := e.Verify(report, nil); got.Verdict != Proven {
 		t.Fatalf("%+v", got)
 	}
-	fetch(t, "GET", serve(t, e.Wrap(refuse(200)))+"/ops/api/v2/orders")
-	if got := e.Verify(report, nil); got.Verdict != ProvenMixed || !slices.Equal(got.Review, []string{"/ops/api/v2", "/ops/api/v2/orders"}) {
+	fetch(t, "GET", serve(t, e.Wrap(below("/ops/api/v2", 200)))+"/ops/api/v2/orders")
+	if got := e.Verify(report, nil); got.Verdict != ProvenMixed || !slices.Equal(got.Review, []string{"/ops/api/v2", "/ops/api/v2/vault"}) {
 		t.Errorf("%+v", got)
 	}
 }

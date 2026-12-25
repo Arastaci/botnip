@@ -152,13 +152,13 @@ func (w *World) API(q *Request) *Reply {
 	c := &call{w: w, q: q, query: parseQuery(q.Query), route: routeUnknown, Reply: &Reply{
 		Status: http.StatusOK, SID: q.Visitor, Stage: 1, Route: "unknown", Header: http.Header{"Content-Type": {typeJSON}},
 	}}
-	sid, sealed, role, tokenErr := w.readToken(q.Header.Get("Authorization"), q.Now)
-	if sealed {
-		c.SID = sid
+	token := w.readToken(q.Header.Get("Authorization"), q.Now)
+	if token.sealed {
+		c.SID = token.sid
 	}
-	if tokenErr == "" {
+	if token.problem == "" {
 		c.Stage = 3 // of a refusal; a success sets its own
-		c.role = clip(role, 40)
+		c.role = clip(token.role, 40)
 	}
 	e, args := w.find(q.Path)
 	if e != nil {
@@ -166,6 +166,8 @@ func (w *World) API(q *Request) *Reply {
 	}
 	c.Header.Set("X-Request-Id", w.pageID(c.SID, c.route, q.N))
 	switch {
+	case e == nil && token.problem != "": // a guess is told where to get a token
+		c.unauthorized(token.problem)
 	case e == nil:
 		c.fail(http.StatusNotFound, "not_found", "no route for "+q.Method+" "+w.Mount+clip(q.Path, 80))
 	case q.Method != e.method && !(q.Method == http.MethodHead && e.method == http.MethodGet):
@@ -173,12 +175,11 @@ func (w *World) API(q *Request) *Reply {
 		c.fail(http.StatusMethodNotAllowed, "method_not_allowed", q.Method+" is not supported here")
 	case q.TooLarge:
 		c.fail(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds 64 KiB")
-	case e.access != open && tokenErr != "":
-		c.Header.Set("WWW-Authenticate", "Bearer")
-		c.fail(http.StatusUnauthorized, "unauthorized", tokenErr+"; get a token from POST "+w.Mount+"/auth/token")
-	case e.access == lowRole && role != w.low && role != w.high:
+	case e.access != open && token.problem != "":
+		c.unauthorized(token.problem)
+	case e.access == lowRole && token.role != w.low && token.role != w.high:
 		c.forbid(w.low)
-	case e.access == highRole && role != w.high:
+	case e.access == highRole && token.role != w.high:
 		c.forbid(w.high)
 	default:
 		refused := c.Stage
@@ -189,6 +190,11 @@ func (w *World) API(q *Request) *Reply {
 		}
 	}
 	return c.Reply
+}
+
+func (c *call) unauthorized(problem string) {
+	c.Header.Set("WWW-Authenticate", "Bearer")
+	c.fail(http.StatusUnauthorized, "unauthorized", problem+"; get a token from POST "+c.w.Mount+"/auth/token")
 }
 
 func (c *call) forbid(required string) {

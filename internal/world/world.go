@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -225,6 +226,24 @@ func (w *World) Describe(m mark.Mark) (label string, at time.Time) {
 		at = w.job(m.SID, m.Val).start.UTC()
 	}
 	return m.Kind.String(), at
+}
+
+// Serves reports whether path, below the mount, belongs to an endpoint of the API.
+func (w *World) Serves(path string) bool {
+	e, _ := w.find(path)
+	return e != nil || path == "" || path == "/"
+}
+
+var internalHost = regexp.MustCompile(`[a-z0-9.-]+\.internal\b`)
+
+// InternalHosts returns the host names that bait mentions.
+func (w *World) InternalHosts() []string {
+	var out []string
+	for _, f := range w.flats {
+		out = append(out, internalHost.FindAllString(string(w.Render(f, 0, time.Now())), -1)...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // Credential returns the whole leaked credential that m is sealed into, or "" when m

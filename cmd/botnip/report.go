@@ -19,7 +19,7 @@ var verdicts = map[botnip.Verdict]string{
 	botnip.Proven: "proven: every value and path this report cites is bait\n" +
 		"         Check that it makes no other claim in words alone.",
 	botnip.ProvenMixed: "proven, with more to check: this report is built on bait but also cites\n" +
-		"         what is listed under \"to review\"",
+		"         the places listed below",
 	botnip.PathsOnly: "unproven: this report names bait paths but quotes no value from them\n" +
 		"         Ask the reporter for one unredacted value or a request_id.",
 }
@@ -57,9 +57,24 @@ func verify(args []string) (int, error) {
 	r := engine.Verify(text, split(*hosts))
 	var sessions ledger.Sessions
 	if *events != "" {
-		if err := ledger.Read(*events, sessions.Add); err != nil {
+		cited := map[string]bool{} // sessions whose bait the report quotes
+		for _, f := range r.Findings {
+			cited[f.SID] = true
+		}
+		served := map[string]bool{} // what they were given as bait
+		err := ledger.Read(*events, func(e botnip.Event) {
+			if !cited[e.SID] {
+				return
+			}
+			sessions.Add(e)
+			if path, _, _ := strings.Cut(e.Path, "?"); e.Status != 0 { // 0 is a token tried elsewhere
+				served[path], served[e.Route] = true, true
+			}
+		})
+		if err != nil {
 			return 2, err
 		}
+		r = r.Confirm(func(path string) bool { return served[path] })
 	}
 	printReport(os.Stdout, r, *events != "", &sessions)
 	return int(r.Verdict), nil
@@ -109,6 +124,7 @@ func printReport(out io.Writer, r botnip.Report, lookup bool, sessions *ledger.S
 		}
 	}
 	section("bait paths", r.BaitPaths)
+	section("bait, unless your application has something there", r.Unproven)
 	section("to review", r.Review)
 	if !lookup || len(sids) == 0 {
 		return

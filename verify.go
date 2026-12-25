@@ -1,10 +1,12 @@
 package botnip
 
 import (
+	"bytes"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Arastaci/botnip/internal/world"
@@ -34,7 +36,8 @@ type Report struct {
 	Verdict   Verdict
 	Findings  []Finding
 	BaitPaths []string // cited paths proven to be bait, or merely known as bait under PathsOnly
-	Review    []string // cited paths and URLs that nothing proves to be bait
+	Unproven  []string // cited paths that carry bait unless the application has something there
+	Review    []string // everything else the report cites
 }
 
 // Verify checks a vulnerability report against this deployment's marks. hosts are
@@ -45,20 +48,21 @@ type Report struct {
 func (e *Engine) Verify(text []byte, hosts []string) Report {
 	var r Report
 	own := map[string]bool{} // files whose own mark is quoted
-	secret := false
-	rest := string(text)
+	seen := map[Finding]bool{}
+	rest := bytes.Clone(text)
 	for _, h := range e.world.Keys.Scan(text) {
 		label, at := e.world.Describe(h.Mark)
-		value := string(text[h.Start:h.End])
-		if s := e.world.Credential(h.Mark); s != "" {
-			secret, value = true, s
+		start := h.Start
+		if s := e.world.Credential(h.Mark); s != "" && bytes.HasSuffix(text[:h.End], []byte(s)) {
+			start = h.End - len(s) // the mark is only its last part
 		}
-		f := Finding{h.Form, label, redact(value), sidString(h.Mark.SID), at}
-		if !slices.Contains(r.Findings, f) {
+		value := string(text[start:h.End])
+		if strings.Contains(value, "/") { // AWS secrets and bcrypt hashes do; that is no path
+			copy(rest[start:h.End], bytes.Repeat([]byte(" "), len(value)))
+		}
+		if f := (Finding{h.Form, label, redact(value), sidString(h.Mark.SID), at}); !seen[f] {
+			seen[f] = true
 			r.Findings = append(r.Findings, f)
-			if strings.Contains(value, "/") { // AWS secrets and bcrypt hashes do; that is no path
-				rest = strings.ReplaceAll(rest, value, " ")
-			}
 		}
 		if path := e.world.OwnPath(h.Mark); path != "" {
 			own[path] = true
@@ -66,33 +70,58 @@ func (e *Engine) Verify(text []byte, hosts []string) Report {
 	}
 	marked := len(r.Findings) > 0
 
-	cited := e.cited(rest, hosts, marked)
-	leaky := 0 // cited files that hold secrets
-	for _, c := range cited {
-		if f := e.flats[c.path]; f != nil && f.Secret {
-			leaky++
-		}
-	}
-	var known []string // bait paths nothing proves
-	for _, c := range cited {
-		f, api := e.flats[c.path], e.belowMount(c.path)
+	for _, c := range e.cited(string(rest), hosts, marked) {
+		// The application answers nothing at an endpoint of the bait API, or the API would be off.
+		api := e.belowMount(c.path) && e.world.Serves(c.path[len(e.world.Mount):])
 		switch {
-		case own[c.path], f != nil && f.Secret && secret && leaky == 1, api && marked:
+		case own[c.path], api && marked:
 			r.BaitPaths = append(r.BaitPaths, c.path)
-		case f != nil, api:
-			known = append(known, c.path)
+		case api, e.flats[c.path] != nil:
+			r.Unproven = append(r.Unproven, c.path)
 		default:
 			r.Review = append(r.Review, c.text)
 		}
 	}
-	switch {
-	case marked:
-		r.Review = append(known, r.Review...)
-		if r.Verdict = Proven; len(r.Review) > 0 {
-			r.Verdict = ProvenMixed
+	if !marked && len(r.Unproven) > 0 {
+		r.Verdict, r.BaitPaths, r.Unproven = PathsOnly, r.Unproven, nil
+	}
+	return r.judged()
+}
+
+// Confirm settles the cited paths that the event log shows the reporter was served as
+// bait: the application had refused them, so it has nothing there.
+func (r Report) Confirm(served func(path string) bool) Report {
+	var left []string
+	for _, path := range r.Unproven {
+		if served(path) {
+			r.BaitPaths = append(r.BaitPaths, path)
+		} else {
+			left = append(left, path)
 		}
-	case len(known) > 0:
-		r.Verdict, r.BaitPaths = PathsOnly, known
+	}
+	r.Unproven = left
+	return r.judged()
+}
+
+func (r Report) judged() Report {
+	// The repository is not there if one of its files was bait.
+	if slices.ContainsFunc(r.BaitPaths, func(path string) bool { return strings.HasPrefix(path, "/.git/") }) && len(r.Findings) > 0 {
+		var left []string
+		for _, path := range r.Review {
+			if slices.Contains([]string{"/.git", "/.git/logs"}, strings.TrimSuffix(path, "/")) {
+				r.BaitPaths = append(r.BaitPaths, path)
+			} else {
+				left = append(left, path)
+			}
+		}
+		r.Review = left
+	}
+	switch {
+	case len(r.Findings) == 0:
+	case len(r.Unproven)+len(r.Review) > 0:
+		r.Verdict = ProvenMixed
+	default:
+		r.Verdict = Proven
 	}
 	return r
 }
@@ -120,9 +149,32 @@ var (
 	pathStart = regexp.MustCompile(`^/(?:$|[A-Za-z0-9._~%{$:@*?#-])`)
 )
 
-// Sites that reports cite for background.
+var methods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+
+// startPage calls add for every request to the start page, like "POST /". A slash
+// without a method is punctuation.
+func startPage(text string, add func(request string)) {
+	for from := 0; ; {
+		i := strings.Index(text[from:], " /")
+		if i < 0 {
+			return
+		}
+		at := from + i
+		from = at + 2
+		after := strings.TrimPrefix(text[from:min(from+2, len(text))], ".") // of a sentence, not of /.env
+		if after != "" && !strings.Contains(" \t\r\n\"'`|,;:)*]", after[:1]) {
+			continue
+		}
+		word := strings.LastIndexFunc(text[:at], func(r rune) bool { return r < 'A' || r > 'Z' }) + 1
+		if slices.Contains(methods, text[word:at]) {
+			add(text[word:from])
+		}
+	}
+}
+
+// Sites that reports cite for background. None of them may host other people's code.
 var references = []string{"owasp.org", "cwe.mitre.org", "cve.org", "nvd.nist.gov", "first.org", "portswigger.net",
-	"developer.mozilla.org", "rfc-editor.org", "wikipedia.org", "github.com"}
+	"developer.mozilla.org", "rfc-editor.org", "wikipedia.org"}
 
 // cited lists the distinct places text points at, in order.
 func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
@@ -131,8 +183,10 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 		site = append(site, strings.ToLower(strings.TrimSpace(h)))
 	}
 	var out []citation
+	seen := map[citation]bool{} // a stranger decides how many there are
 	add := func(c citation) {
-		if !slices.Contains(out, c) {
+		if !seen[c] {
+			seen[c] = true
 			out = append(out, c)
 		}
 	}
@@ -150,6 +204,7 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 			add(citation{clip(target, 200), "/"})
 		}
 	}
+	internal := sync.OnceValue(e.world.InternalHosts)
 	text = urlForm.ReplaceAllStringFunc(text, func(raw string) string {
 		raw = trimProse(raw)
 		u, err := url.Parse(raw)
@@ -157,11 +212,11 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 			add(citation{text: clip(raw, 200)})
 			return " "
 		}
-		switch internal := e.world.Slug + ".internal"; {
+		switch host := strings.ToLower(u.Hostname()); {
 		case slices.Contains(site, world.HostPort(u)):
 			u.Scheme, u.Host, u.User = "", "", nil
 			onSite(u.String())
-		case marked && under(u.Hostname(), internal):
+		case marked && under(host, "internal") && slices.Contains(internal(), host):
 		case slices.ContainsFunc(references, func(ref string) bool { return under(u.Hostname(), ref) }):
 		default:
 			add(citation{text: clip(raw, 200)})
@@ -171,6 +226,7 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 	for _, host := range site { // the site's name without a scheme
 		text = strings.ReplaceAll(text, host+"/", " /")
 	}
+	startPage(text, func(request string) { add(citation{request, "/"}) })
 	for _, m := range pathForm.FindAllStringSubmatch(text, -1) {
 		path := m[1]
 		if i := strings.IndexAny(path, "[]()?#"); i >= 0 && path[i] != '?' && path[i] != '#' {

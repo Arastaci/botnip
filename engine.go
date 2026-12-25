@@ -185,7 +185,10 @@ func (h *handler) passThrough(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) serveFile(w http.ResponseWriter, r *http.Request, flat *world.Flat) {
 	t := &takeover{real: w, h: h, r: r, flat: flat}
-	h.next.ServeHTTP(t, plainRequest(r, t.maybeFallback()))
+	if t.maybeFallback() {
+		t.r = without(r, comparable)
+	}
+	h.next.ServeHTTP(t, t.r)
 	if !t.refused() {
 		return
 	}
@@ -203,8 +206,12 @@ func (h *handler) serveFile(w http.ResponseWriter, r *http.Request, flat *world.
 
 func (h *handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 	r, body, tooLarge := peekBody(r)
-	t := &takeover{real: w, h: h, r: r}
-	h.next.ServeHTTP(t, plainRequest(r, t.maybeFallback()))
+	t := &takeover{real: w, h: h, r: without(r, comparable, conditional)}
+	// An application that checks credentials before it routes would refuse ours on any path.
+	if h.world.Issued(r.Header.Get("Authorization")) {
+		t.r = without(t.r, []string{"Authorization"})
+	}
+	h.next.ServeHTTP(t, t.r)
 	if !t.refused() {
 		h.collision(t)
 		return
@@ -222,20 +229,30 @@ func (h *handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 // collision turns the API off for good when the application served something below
-// the mount: bait must not mix with real routes. Answers an outage, a rate limit, a
-// body parser, a redirect rule or a CORS filter gives on any path prove nothing.
+// the mount: bait must not mix with real routes. An answer it gives on any path, such
+// as a login filter's, or while it is failing proves nothing, or one request could
+// switch the bait off for everybody.
 func (h *handler) collision(t *takeover) {
-	if t.r.Method == http.MethodHead || t.r.Method == http.MethodOptions {
+	if t.r.Method == http.MethodHead || t.r.Method == http.MethodOptions || h.apiOff.Load() {
 		return
 	}
 	switch s := t.status; {
-	case s/100 == 2, s == http.StatusSwitchingProtocols, s == http.StatusNotModified, s == http.StatusUnauthorized:
-		if h.apiOff.CompareAndSwap(false, true) {
-			slog.Warn("botnip: the application answers below the bait mount; API bait is off until restart, choose another mount",
-				"mount", h.world.Mount, "path", t.r.URL.Path, "status", s)
+	case s == http.StatusSwitchingProtocols, t.page == pageDiffers:
+	case s == http.StatusUnauthorized, s/100 == 2 && t.page == noPage:
+		if other := get(h.next, t.r, randomPath()); failing(other.status) || other.status == s && other.page() == nil {
+			return
 		}
+	default:
+		return
+	}
+	if h.apiOff.CompareAndSwap(false, true) {
+		slog.Warn("botnip: the application answers below the bait mount; API bait is off until restart, choose another mount",
+			"mount", h.world.Mount, "path", t.r.URL.Path, "status", t.status)
 	}
 }
+
+// failing reports whether status says nothing about the path asked for.
+func failing(status int) bool { return status >= 500 || status == http.StatusTooManyRequests }
 
 // sleep holds an answer back like a slow query, for as many visitors as there are
 // slots, and returns how long that took.
@@ -353,15 +370,28 @@ func parseIP(s string) (netip.Addr, bool) {
 	return a.Unmap().WithZone(""), err == nil
 }
 
-// plainRequest returns r for the application. When the answer may have to be compared
-// with a fallback page, it asks for the whole page without compression.
-func plainRequest(r *http.Request, compare bool) *http.Request {
-	if !compare || r.Header["Accept-Encoding"] == nil && r.Header["Range"] == nil {
-		return r
+var (
+	// Without these the application answers with a whole page that can be compared.
+	comparable = []string{"Accept-Encoding", "Range"}
+	// Without these it answers at all, instead of "not modified".
+	conditional = []string{"If-Match", "If-Modified-Since", "If-None-Match", "If-Range", "If-Unmodified-Since"}
+)
+
+// without returns r less the given headers. The caller's request is left alone.
+func without(r *http.Request, lists ...[]string) *http.Request {
+	c := r
+	for _, names := range lists {
+		for _, name := range names {
+			if r.Header[name] == nil {
+				continue
+			}
+			if c == r {
+				c = new(http.Request)
+				*c = *r
+				c.Header = maps.Clone(r.Header)
+			}
+			delete(c.Header, name)
+		}
 	}
-	c := *r
-	c.Header = maps.Clone(r.Header)
-	delete(c.Header, "Accept-Encoding")
-	delete(c.Header, "Range")
-	return &c
+	return c
 }

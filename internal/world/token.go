@@ -37,44 +37,57 @@ func (w *World) sign(body string) string {
 	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
-// readToken checks an Authorization header. sealed reports whether the token ID is
-// one of ours and sid its session; problem is empty when the token is valid.
-func (w *World) readToken(authorization string, now time.Time) (sid uint32, sealed bool, role, problem string) {
-	const bad = "token signature verification failed"
-	scheme, token, _ := strings.Cut(authorization, " ")
-	token = strings.TrimSpace(token)
-	if !strings.EqualFold(scheme, "Bearer") || token == "" {
-		return 0, false, "", "missing bearer token"
+// token is what an Authorization header turns out to carry.
+type token struct {
+	sealed  bool // its ID was issued here, to session sid
+	sid     uint32
+	role    string
+	problem string // why it is refused, or "" when it is valid
+}
+
+// signed reports whether a token's last segment is this deployment's signature.
+func (w *World) signed(text string) bool {
+	dot := strings.LastIndexByte(text, '.')
+	return dot > 0 && hmac.Equal([]byte(strings.TrimRight(text[dot+1:], "=")), []byte(w.sign(text[:dot])))
+}
+
+func (w *World) readToken(authorization string, now time.Time) token {
+	scheme, text, _ := strings.Cut(authorization, " ")
+	text = strings.TrimSpace(text)
+	if !strings.EqualFold(scheme, "Bearer") || text == "" {
+		return token{problem: "missing bearer token"}
 	}
-	dot := strings.LastIndexByte(token, '.')
-	head, payload, ok := strings.Cut(token[:max(dot, 0)], ".")
+	dot := strings.LastIndexByte(text, '.')
+	head, payload, ok := strings.Cut(text[:max(dot, 0)], ".")
 	if !ok {
-		return 0, false, "", "malformed token"
+		return token{problem: "malformed token"}
 	}
 	var header struct {
 		Alg string `json:"alg"`
 	}
-	if !decodeSegment(head, &header) || header.Alg != "HS256" ||
-		!hmac.Equal([]byte(strings.TrimRight(token[dot+1:], "=")), []byte(w.sign(token[:dot]))) {
-		return 0, false, "", bad
+	if !decodeSegment(head, &header) || header.Alg != "HS256" || !w.signed(text) {
+		return token{problem: "token signature verification failed"}
 	}
+	var t token
 	var claims struct {
 		Role string  `json:"role"`
 		ID   string  `json:"jti"`
 		Exp  float64 `json:"exp"`
 	}
 	if !decodeSegment(payload, &claims) {
-		return 0, false, "", "malformed token claims"
+		t.problem = "malformed token claims"
+		return t
 	}
+	t.role = claims.Role
 	for _, h := range w.Keys.Scan([]byte(clip(claims.ID, 64))) {
 		if h.Mark.Kind == mark.Token {
-			sid, sealed = h.Mark.SID, true
+			t.sid, t.sealed = h.Mark.SID, true
 		}
 	}
 	if claims.Exp != 0 && float64(now.Unix()) >= claims.Exp {
-		return sid, sealed, claims.Role, "token expired"
+		t.problem = "token expired"
 	}
-	return sid, sealed, claims.Role, ""
+	return t
 }
 
 func decodeSegment(s string, v any) bool {
@@ -89,6 +102,17 @@ func (w *World) TokenPrefix() string { return "Bearer " + w.jwtHead + "." }
 // TokenSession returns the session of a token signed with this deployment's key,
 // expired or not.
 func (w *World) TokenSession(authorization string, now time.Time) (sid uint32, ok bool) {
-	sid, sealed, _, problem := w.readToken(authorization, now)
-	return sid, sealed && (problem == "" || problem == "token expired")
+	t := w.readToken(authorization, now)
+	return t.sid, t.sealed
+}
+
+// Issued reports whether an Authorization header carries credentials from this world:
+// any token signed with its key, forged ones included, or a leaked secret.
+func (w *World) Issued(authorization string) bool {
+	scheme, value, _ := strings.Cut(authorization, " ")
+	if strings.EqualFold(scheme, "Basic") {
+		b, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(clip(value, 512)))
+		return len(w.Keys.Scan(b)) > 0
+	}
+	return w.signed(strings.TrimSpace(value))
 }

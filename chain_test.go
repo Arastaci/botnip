@@ -340,7 +340,7 @@ func TestChainWalk(t *testing.T) {
 func TestNoStepCanBeSkipped(t *testing.T) {
 	inBubble(t, func(t *testing.T, e *Engine, a *attacker) {
 		a.readEnv()
-		a.want(a.do("GET", a.api+"/customers-or-not", "", ""), 404, "not_found")
+		a.want(a.do("GET", a.api+"/customers-or-not", "", ""), 401, "POST "+a.api+"/auth/token")
 		a.login()
 		list := a.api + "/" + a.noun
 		if r := a.want(a.do("GET", list, "", ""), 401, "/auth/token"); r.header.Get("WWW-Authenticate") != "Bearer" {
@@ -606,13 +606,88 @@ func TestEventStages(t *testing.T) {
 	stage(5)
 }
 
+// below answers with status under prefix and with 404 everywhere else.
+func below(prefix string, status int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, prefix) {
+			w.WriteHeader(status)
+		} else {
+			w.WriteHeader(404)
+		}
+		io.WriteString(w, "app")
+	}
+}
+
+// Whatever an application does on every path, or while it is failing, is no route. If it
+// counted as one, a single request could switch the bait off for everybody.
+func TestCollisionNeedsEvidence(t *testing.T) {
+	const mount = "/ops/api/v2"
+	page := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, spaPage(r.URL.Path))
+	}
+	spa := func(random int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case random != 0 && !strings.HasPrefix(r.URL.Path, mount):
+				w.WriteHeader(random)
+			case r.Header.Get("If-Modified-Since") != "":
+				w.WriteHeader(304)
+			default:
+				page(w, r)
+			}
+		}
+	}
+	filter := func(w http.ResponseWriter, r *http.Request) { // knows no token but its own
+		w.WriteHeader(map[bool]int{true: 401, false: 404}[r.Header.Get("Authorization") != ""])
+	}
+	inSPA := func(answer http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, mount) {
+				answer(w, r)
+				return
+			}
+			page(w, r)
+		}
+	}
+	for name, c := range map[string]struct {
+		app    http.HandlerFunc
+		header []string
+		off    bool
+	}{
+		"filter refuses a foreign token": {app: filter, header: []string{"Authorization", "Bearer x"}},
+		"revalidated page":               {app: spa(0), header: []string{"If-Modified-Since", "Sat, 01 Jan 2022 00:00:00 GMT"}},
+		"page, then rate limit":          {app: spa(429)},
+		"page, then outage":              {app: spa(502)},
+		"200 for everything":             {app: refuse(200)},
+		"login for everything":           {app: refuse(401)},
+		"route":                          {app: below(mount, 200), off: true},
+		"route behind a login":           {app: below(mount, 401), off: true},
+		"route in a single-page app":     {app: inSPA(refuse(200)), off: true},
+		"page of its own":                {app: inSPA(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "<!doctype html><title>Docs</title>") }), off: true},
+	} {
+		e := newEngine(t, Options{Mount: mount})
+		fetch(t, "GET", serve(t, e.Wrap(c.app))+mount+"/vault", c.header...)
+		if off := e.apiOff.Load(); off != c.off {
+			t.Errorf("%s: API off %v, want %v", name, off, c.off)
+		}
+	}
+
+	// The whole point of the leaked credentials is that they work, there too.
+	e := newEngine(t, Options{Mount: mount})
+	a := &attacker{t: t, h: e.Wrap(http.HandlerFunc(filter)), ip: "198.51.100.7"}
+	a.readEnv()
+	a.login()
+	a.want(a.do("GET", a.api+"/"+a.noun, a.token, ""), 200, "")
+	a.want(a.do("GET", a.api+"/vault", a.forge("nobody"), ""), 403, "")
+	a.want(a.do("POST", a.api+"/auth/token", "", "grant_type=client_credentials", "Authorization",
+		"Basic "+base64.StdEncoding.EncodeToString([]byte(a.id+":"+a.secret))), 200, "access_token")
+}
+
 func TestCollisionTurnsTheAPIOff(t *testing.T) {
 	status, method := 404, "GET"
-	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(status)
-		io.WriteString(w, "app")
-	})
 	e := newEngine(t, Options{})
+	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { below(e.Mount(), status)(w, r) })
 	a := &attacker{t: t, h: e.Wrap(app), ip: "198.51.100.7"}
 	try := func() bool {
 		r := a.do(method, e.Mount()+"/vault", "", "")

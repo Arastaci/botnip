@@ -83,19 +83,17 @@ http.ListenAndServe(":8080", engine.Wrap(app))
 botnip verify -public-url https://shop.example.com -events events.jsonl report.md
 ```
 
-Use the key, `-mount` and `-disable` that `run` had. Attachments can follow as further files; without files it reads standard input. `-host` names further addresses of your site.
+Use the key, `-mount` and `-disable` that `run` had. Attachments can follow as further files; without files it reads standard input. `-host` names further addresses of your site. With `-events` it also knows which paths the reporter was served as bait, and shows when they came, from where, and how far they got.
 
 | Exit code | Verdict | What to do |
 |---|---|---|
 | 0 | Nothing in the report comes from botnip | Triage as usual |
-| 10 | Every value and path it cites is bait | Close it |
-| 11 | Built on bait, but it also cites other things | Check the items under "to review" |
+| 10 | Every value and path it cites is bait | Skim it for claims that name no path, then close it |
+| 11 | Built on bait, but it also cites other things | Check the places it lists |
 | 12 | It names bait paths but quotes no value | Ask for one unredacted value or `request_id` |
 | 2 | Error | |
 
-A bait value only vouches for the bait it belongs to. Every other path or address in the report is listed for review, even when it is probably harmless. verify reads values and paths, not prose: skim a report with exit code 10 for claims that name no path.
-
-With `-events` it also shows when the visitor came, from where, and how far they got.
+A bait value only vouches for the bait it belongs to. Every other path or address in the report is listed, even when it is probably harmless: `verify` would rather cost you a minute than hide a real finding.
 
 ## See what visitors did
 
