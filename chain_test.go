@@ -749,14 +749,14 @@ func TestPrefixFilterIsNoRoute(t *testing.T) {
 func TestFallbackThatVariesIsNoRoute(t *testing.T) {
 	const mount = "/ops/api/v2"
 	for name, header := range map[string][]string{
-		"language": {"Accept-Language", "tr"}, "signed in": {"Cookie", "session=1"}, "new version": nil,
+		"language": {"Accept-Language", "en-GB"}, "signed in": {"Cookie", "session=1"}, "new version": nil,
 	} {
 		var updated atomic.Bool
 		e := newEngine(t, Options{Mount: mount})
 		base := serve(t, e.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			title, menu := "Shop", ""
-			if r.Header.Get("Accept-Language") == "tr" {
-				title = "Mağaza"
+			if r.Header.Get("Accept-Language") == "en-GB" {
+				title = "Shop (UK)"
 			}
 			if r.Header.Get("Cookie") != "" {
 				menu = strings.Repeat("<li>menu</li>", 40)
