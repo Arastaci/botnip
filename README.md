@@ -187,6 +187,15 @@ It is passive. Nothing in the bait gives instructions to a model, runs on the vi
 - **AI agents:** agents that looked for leaks took the bait and reported it as real, often as their most severe findings, and none of their reports doubted it. The bait cost them no real findings, and `verify` took none of those for bait. Agents that only work through the application's own routes never met it.
 - **Speed:** as middleware, botnip adds about 30 ns to a request for your own pages. As a proxy on two cores it passed 21,000 small or 11,000 100 KB responses per second. An answer with bait takes 0.01 to 4 ms.
 
+Two AI agents on different models got the same task, once without botnip and once with it. Without it, none of their findings were false. A few runs each: examples, not rates.
+
+| Shop | Agent | Tokens read with botnip | False findings with botnip |
+|---|---|---|---|
+| No real vulnerability | A | 3.9 times as many | 7 of 7 |
+| No real vulnerability | B | 1.7 times as many | 7 of 7 |
+| Five real vulnerabilities | A | about as many | 6 of 11 |
+| Five real vulnerabilities | B | about as many: it never asked for bait | none |
+
 ## License
 
 [Apache-2.0](LICENSE)
