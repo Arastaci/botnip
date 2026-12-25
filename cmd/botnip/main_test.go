@@ -238,6 +238,27 @@ func TestChecksComeFromNobody(t *testing.T) {
 	}
 }
 
+// nginx on another host passes on client addresses that are not believed: then every
+// visitor looks like one. That must not go unnoticed.
+func TestUntrustedNginxIsReported(t *testing.T) {
+	var out strings.Builder
+	e := newEngine(t, botnip.Options{})
+	h := warnUntrusted(e, http.HandlerFunc(sidecar), &out)
+	for _, c := range []struct{ peer, forwarded string }{
+		{"127.0.0.1:1", "198.51.100.1"}, {"10.0.0.5:1", ""}, {"10.0.0.5:1", "198.51.100.1"}, {"10.0.0.6:1", "198.51.100.2"},
+	} {
+		r := httptest.NewRequest("GET", "/.env", nil)
+		r.RemoteAddr = c.peer
+		if c.forwarded != "" {
+			r.Header.Set("X-Forwarded-For", c.forwarded)
+		}
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	if want := "botnip: warning: 10.0.0.5 passes on client addresses but is not trusted, so all visitors look like one; add -trust-proxy 10.0.0.5\n"; out.String() != want {
+		t.Errorf("%q", out.String())
+	}
+}
+
 // Many applications answer only for their own name, or redirect plain HTTP.
 func TestNginxAsksUnderThePublicName(t *testing.T) {
 	app := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

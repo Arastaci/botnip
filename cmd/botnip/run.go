@@ -103,7 +103,11 @@ func run(args []string) (int, error) {
 	}
 	announce(os.Stderr, engine, *publicURL, listener.Addr().String(), *upstream)
 
-	server := &http.Server{Handler: engine.Wrap(app), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	handler := engine.Wrap(app)
+	if *upstream == "" {
+		handler = warnUntrusted(engine, handler, os.Stderr)
+	}
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	failed := make(chan error, 1)
@@ -253,6 +257,21 @@ func (b *buffers) Put(p []byte) {
 
 const nginx404 = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n" +
 	"<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+
+// warnUntrusted says once when nginx passes on client addresses but connects from an
+// address that is not trusted: then every visitor looks like nginx, one session.
+func warnUntrusted(e *botnip.Engine, next http.Handler, out io.Writer) http.Handler {
+	var once sync.Once
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header["X-Forwarded-For"] != nil && !e.TrustsPeer(r) {
+			once.Do(func() {
+				peer, _, _ := net.SplitHostPort(r.RemoteAddr)
+				fmt.Fprintf(out, "botnip: warning: %s passes on client addresses but is not trusted, so all visitors look like one; add -trust-proxy %s\n", peer, peer)
+			})
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 // sidecar stands in for the application next to nginx, which sends only bait paths.
 func sidecar(w http.ResponseWriter, _ *http.Request) {
