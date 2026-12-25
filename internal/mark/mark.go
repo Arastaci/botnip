@@ -149,14 +149,19 @@ func (k *Keys) UUID(m Mark) string {
 // Code seals m as 22 base62 characters.
 func (k *Keys) Code(m Mark) string { return Base62(k.Seal(m, 0)) }
 
+// awsSlot is what an access key ID carries where AWS encodes the kind of resource: the
+// slot of the world that issues it, AWSKeyID. A key with another was not made here.
+const awsSlot = 3
+
 // AWSKeyID returns a well-formed access key ID. AWS encodes the owning account in
 // the ID; here that account is fixed per deployment and doubles as the authenticator.
-func (k *Keys) AWSKeyID(sid uint32, slot uint8) string {
+// It is a weak one: whoever saw one key can make more, for any session.
+func (k *Keys) AWSKeyID(sid uint32) string {
 	var b [10]byte
-	head := 1<<47 | k.acct<<7 | uint64(slot&0x7f)
+	head := 1<<47 | k.acct<<7 | awsSlot
 	binary.BigEndian.PutUint16(b[0:], uint16(head>>32))
 	binary.BigEndian.PutUint32(b[2:], uint32(head))
-	binary.BigEndian.PutUint32(b[6:], sid^k.awsMask(slot&0x7f))
+	binary.BigEndian.PutUint32(b[6:], sid^k.awsMask(awsSlot))
 	return "AKIA" + base32Raw.EncodeToString(b[:])
 }
 

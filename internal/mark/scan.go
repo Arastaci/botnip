@@ -110,15 +110,10 @@ func (s *scanner) aws(i int) (Mark, int, bool) {
 		return Mark{}, 0, false
 	}
 	head := uint64(binary.BigEndian.Uint16(b[0:]))<<32 | uint64(binary.BigEndian.Uint32(b[2:]))
-	if (head&0x7fffffffff80)>>7 != s.k.acct {
+	if (head&0x7fffffffff80)>>7 != s.k.acct || head&0x7f != awsSlot {
 		return Mark{}, 0, false
 	}
-	slot := uint8(head & 0x7f)
-	return Mark{
-		SID:  binary.BigEndian.Uint32(b[6:]) ^ s.k.awsMask(slot),
-		Val:  uint32(slot),
-		Kind: Secret,
-	}, end, true
+	return Mark{SID: binary.BigEndian.Uint32(b[6:]) ^ s.k.awsMask(awsSlot), Val: awsSlot, Kind: Secret}, end, true
 }
 
 func (s *scanner) bcrypt(i int) (Mark, int, bool) {

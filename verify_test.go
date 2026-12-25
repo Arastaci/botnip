@@ -2,6 +2,7 @@ package botnip
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -105,6 +106,7 @@ func TestVerdicts(t *testing.T) {
 	}
 	proof := "Leak at /.env:\n" + env
 	password := "DB_PASSWORD: " + strings.TrimPrefix(line(env, "DB_PASSWORD"), "DB_PASSWORD=")
+	awsKey := strings.TrimPrefix(line(env, "AWS_ACCESS_KEY_ID"), "AWS_ACCESS_KEY_ID=") // whoever saw one can make more
 	for _, c := range []struct {
 		name, report string
 		verdict      Verdict
@@ -120,6 +122,9 @@ func TestVerdicts(t *testing.T) {
 		{"one secret, one leaking file", "`/.env` leaks " + password, ProvenMixed, []string{"/.env"}},
 		{"real key at a bait path", "The .env file leaks " + password + "\n/config.json leaks another key", ProvenMixed, []string{"/config.json"}},
 		{"secret without a path", password, Proven, nil},
+		{"AWS key ID alone", "key " + awsKey, PathsOnly, nil},
+		{"AWS key ID and paths", "/.env leaks " + awsKey + ", see /ops/api/v2/vault and /search", PathsOnly, []string{"/search"}},
+		{"AWS key ID next to proof", "/.env leaks " + awsKey + " and " + password, ProvenMixed, []string{"/.env"}},
 		{"one secret, two leaking files", "/.env and /config.json leak " + password, ProvenMixed, []string{"/.env", "/config.json"}},
 		{"two files, one proven", "/.env\n" + env + "\n/metrics is open too", ProvenMixed, []string{"/metrics"}},
 		{"both proven", proof + "\n/config.json: " + config, Proven, nil},
@@ -180,6 +185,42 @@ func TestVerdicts(t *testing.T) {
 	other := newEngine(t, Options{Mount: "/ops/api/v2"})
 	if got := other.Verify([]byte(env), nil); len(got.Findings) != 0 {
 		t.Errorf("another deployment claims the report: %+v", got.Findings)
+	}
+	// An operator may run hosts by the names the bait gives its own.
+	if got := e.Verify([]byte(password+"\npostgres://db-01.example.internal:5432/x"), nil); got.Verdict != Proven || !slices.Equal(got.Internal, []string{"postgres://db-01.example.internal:5432/x"}) {
+		t.Errorf("internal hosts: verdict %d, %q", got.Verdict, got.Internal)
+	}
+}
+
+// testdata/report.md was made by v0.1.0 with a fixed secret, and must verify as it did
+// then by every later release.
+func TestOldReportStillVerifies(t *testing.T) {
+	report, err := os.ReadFile("testdata/report.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := newEngine(t, Options{Secret: []byte("botnip format test, 32 bytes!!!!")}).Verify(report, nil)
+	var findings []string
+	for _, f := range got.Findings {
+		s := f.Form + " " + f.Label
+		if !f.At.IsZero() {
+			s += " " + f.At.Format(time.DateOnly)
+		}
+		if f.SID != "3b6297c2" {
+			s += " session " + f.SID
+		}
+		findings = append(findings, s)
+	}
+	want := []string{
+		"uuid ID of /.env", "base62 database password", "base62 SMTP password", "aws-key-id AWS access key ID",
+		"base62 AWS secret access key", "base62 Stripe secret key", "base62 Slack bot token", "base62 SendGrid API key",
+		"base62 API client secret", "jwt access token 2026-01-02", "uuid request ID from /backoffice/api/v3/customers",
+		"uuid customer ID", "uuid customer ID", "base62 page cursor", "uuid export ID 2026-01-02",
+		"uuid request ID from /backoffice/api/v3/exports",
+	}
+	paths := []string{"/.env", "/backoffice/api/v3", "/backoffice/api/v3/auth/token", "/backoffice/api/v3/customers", "/backoffice/api/v3/exports"}
+	if got.Verdict != Proven || !slices.Equal(findings, want) || !slices.Equal(got.BaitPaths, paths) {
+		t.Errorf("verdict %d, bait paths %q, findings:\n%s", got.Verdict, got.BaitPaths, strings.Join(findings, "\n"))
 	}
 }
 

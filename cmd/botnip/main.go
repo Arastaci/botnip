@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net/netip"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 
@@ -23,12 +24,13 @@ const usage = `usage: botnip <command> [flags]
   nginx    print the nginx configuration that sends refused requests to "run"
   verify   check whether a vulnerability report is built on bait
   stats    show what each visitor did and what it cost them
+  version  show the release and commit this binary was built from
 
 "botnip <command> -h" lists the flags of a command.
 `
 
 func main() {
-	commands := map[string]func(args []string) (int, error){"run": run, "nginx": nginx, "verify": verify, "stats": stats}
+	commands := map[string]func(args []string) (int, error){"run": run, "nginx": nginx, "verify": verify, "stats": stats, "version": version}
 	if len(os.Args) < 2 || commands[os.Args[1]] == nil {
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -38,6 +40,29 @@ func main() {
 		fmt.Fprintln(os.Stderr, "botnip:", err)
 	}
 	os.Exit(code)
+}
+
+// version prints the release, commit and Go version a binary was built from: reports
+// made by one release verify with any later one, so the operator must know which ran.
+func version(args []string) (int, error) {
+	flag.NewFlagSet("version", flag.ExitOnError).Parse(args)
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return 1, errors.New("this binary carries no build information")
+	}
+	line := "botnip " + info.Main.Version
+	settings := map[string]string{}
+	for _, s := range info.Settings {
+		settings[s.Key] = s.Value
+	}
+	if commit := settings["vcs.revision"]; commit != "" {
+		line += ", commit " + commit[:min(len(commit), 12)]
+		if settings["vcs.modified"] == "true" {
+			line += " with local changes"
+		}
+	}
+	fmt.Println(line + ", " + info.GoVersion)
+	return 0, nil
 }
 
 // deployment holds the flags that every command must be given alike: they decide what

@@ -3,6 +3,8 @@ package botnip
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -20,16 +22,17 @@ import (
 // It exposes the real header map throughout, so trailers, 1xx responses and handlers
 // that keep the map behave exactly as without it.
 type takeover struct {
-	real   http.ResponseWriter
-	h      *handler
-	r      *http.Request
-	flat   *world.Flat // nil under the mount
-	state  state
-	status int
-	page   comparison
-	held   []byte      // body kept back while state is holding
-	flush  bool        // the application flushed meanwhile
-	saved  http.Header // headers of the refused answer
+	real    http.ResponseWriter
+	h       *handler
+	r       *http.Request
+	flat    *world.Flat // nil under the mount
+	state   state
+	status  int
+	page    comparison
+	held    []byte      // body kept back while state is holding
+	gzipped bool        // and compressed with gzip
+	flush   bool        // the application flushed meanwhile
+	saved   http.Header // headers of the refused answer
 }
 
 type state uint8
@@ -69,8 +72,8 @@ func (t *takeover) WriteHeader(status int) {
 	switch {
 	case t.h.refusal(t.flat, status) && !suppressed(t.flat, t.Header()):
 		t.take()
-	case status/100 == 2 && t.maybeFallback() && maybeHTML(t.Header()):
-		t.state = holding
+	case status == http.StatusOK && t.maybeFallback() && maybeHTML(t.Header(), true):
+		t.state, t.gzipped = holding, t.Header()["Content-Encoding"] != nil
 	default:
 		t.pass()
 	}
@@ -85,7 +88,7 @@ func (t *takeover) Write(b []byte) (int, error) {
 		return len(b), nil
 	case holding:
 		t.held = append(t.held, b...)
-		if page := trimPage(t.held); len(t.held) > maxHeld || len(page) > 0 && page[0] != '<' {
+		if page := trimPage(t.held); len(t.held) > maxHeld || !t.gzipped && len(page) > 0 && page[0] != '<' {
 			t.pass()
 		}
 		return len(b), nil
@@ -138,7 +141,11 @@ func (t *takeover) refused() bool {
 		t.WriteHeader(http.StatusOK)
 	}
 	if t.state == holding {
-		if t.page = t.h.spa.compare(t.h.next, t.r, t.held, t.flat == nil); t.page == pageMatches && !suppressed(t.flat, t.Header()) {
+		page := t.held
+		if t.gzipped {
+			page = gunzip(page)
+		}
+		if t.page = t.h.spa.compare(t.h.next, t.r, page, t.flat == nil); t.page == pageMatches && !suppressed(t.flat, t.Header()) {
 			t.take()
 		} else {
 			t.pass()
@@ -174,7 +181,7 @@ var crawlers = []string{"bot", "crawl", "spider", "slurp"}
 
 var dropped = []string{
 	"Accept-Ranges", "Age", "Allow", "Cache-Control", "Cache-Tag", "Content-Disposition", "Content-Encoding",
-	"Content-Length", "Content-Range", "Content-Type", "Etag", "Expires", "Last-Modified", "Location",
+	"Content-Length", "Content-Range", "Content-Type", "Edge-Control", "Etag", "Expires", "Last-Modified", "Location",
 	"Surrogate-Control", "Surrogate-Key", "Trailer", "Transfer-Encoding", "X-Accel-Expires",
 }
 
@@ -197,9 +204,26 @@ func (t *takeover) maybeFallback() bool {
 	return t.r.Method != http.MethodHead && (t.flat == nil || strings.Contains(t.flat.Path, "."))
 }
 
-func maybeHTML(hd http.Header) bool {
+// maybeHTML reports whether hd may describe an HTML page that can be compared: one that
+// is not encoded, or in gzip if that may be undone.
+func maybeHTML(hd http.Header, gzipped bool) bool {
 	ct := hd.Get("Content-Type")
-	return (ct == "" || strings.HasPrefix(strings.ToLower(ct), "text/html")) && hd["Trailer"] == nil && hd["Content-Encoding"] == nil
+	enc := hd["Content-Encoding"]
+	return (ct == "" || strings.HasPrefix(strings.ToLower(ct), "text/html")) && hd["Trailer"] == nil &&
+		(enc == nil || gzipped && len(enc) == 1 && strings.EqualFold(enc[0], "gzip"))
+}
+
+// gunzip returns a held page decompressed, or nil if it is no gzip or too large to compare.
+func gunzip(held []byte) []byte {
+	z, err := gzip.NewReader(bytes.NewReader(held))
+	if err != nil {
+		return nil
+	}
+	page, err := io.ReadAll(io.LimitReader(z, maxHeld+1))
+	if err != nil || len(page) > maxHeld {
+		return nil
+	}
+	return page
 }
 
 // fallbackCache remembers the page a single-page app returns for unknown paths.
@@ -209,6 +233,32 @@ type fallbackCache struct {
 	ok    bool // unknown paths return a 2xx HTML page
 	title string
 	size  int
+}
+
+// pages reports whether the application answers unknown paths with a 2xx page, or may:
+// that cannot be told while it is failing.
+func (c *fallbackCache) pages(app http.Handler, r *http.Request) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stale() && !c.learn(app, r) {
+		return true
+	}
+	return c.ok
+}
+
+func (c *fallbackCache) stale() bool { return c.at.IsZero() || time.Since(c.at) >= time.Minute }
+
+// learn asks the application for a random path and remembers its page. It reports
+// false while the application is failing. The caller holds mu.
+func (c *fallbackCache) learn(app http.Handler, r *http.Request) bool {
+	unknown := get(app, r, randomPath(0))
+	if failing(unknown.status) {
+		return false
+	}
+	page := unknown.page()
+	c.ok, c.title, c.size = page != nil, title(page), len(page)
+	c.at = time.Now()
+	return true
 }
 
 // compare tells whether body is that page. It asks the application for a random path
@@ -221,15 +271,9 @@ func (c *fallbackCache) compare(app http.Handler, r *http.Request, body []byte, 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for ask := c.at.IsZero() || time.Since(c.at) >= time.Minute; ; ask = true {
-		if ask {
-			unknown := get(app, r, randomPath(0))
-			if failing(unknown.status) {
-				return undecided
-			}
-			page := unknown.page()
-			c.ok, c.title, c.size = page != nil, title(page), len(page)
-			c.at = time.Now()
+	for ask := c.stale(); ; ask = true {
+		if ask && !c.learn(app, r) {
+			return undecided
 		}
 		if c.ok && title(body) == c.title && near(len(body), c.size) {
 			return pageMatches

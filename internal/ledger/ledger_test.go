@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -45,12 +46,12 @@ func TestLogKeepsOrderAndRotates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const n = 30
+	const n = 200
 	for i := range n {
 		l.Add(Event{SID: fmt.Sprint(i), Path: strings.Repeat("p", 60)})
 	}
-	if dropped := l.Close(); dropped != 0 {
-		t.Fatalf("dropped %d", dropped)
+	if dropped, limited := l.Close(); dropped+limited != 0 {
+		t.Fatalf("dropped %d, limited %d", dropped, limited)
 	}
 	events := readAll(t, path)
 	for i := 1; i < len(events); i++ {
@@ -58,14 +59,21 @@ func TestLogKeepsOrderAndRotates(t *testing.T) {
 			t.Fatalf("event %s follows %s", b, a)
 		}
 	}
-	if len(events) < n/2 || events[len(events)-1].SID != fmt.Sprint(n-1) {
-		t.Fatalf("%d events, last %+v", len(events), events[len(events)-1])
+	if len(events) < n/3 || events[0].SID == "0" || events[len(events)-1].SID != fmt.Sprint(n-1) { // five files of 20 or so
+		t.Fatalf("%d events, first %+v, last %+v", len(events), events[0], events[len(events)-1])
 	}
-	for _, p := range []string{path, path + ".1"} {
+	for n := range logKept + 1 {
+		p := path
+		if n > 0 {
+			p = rotated(path, n)
+		}
 		info, err := os.Stat(p)
 		if err != nil || info.Size() > 4000 || info.Mode().Perm() != 0o600 {
 			t.Errorf("%s: %v %v", p, info, err)
 		}
+	}
+	if _, err := os.Stat(rotated(path, logKept+1)); err == nil {
+		t.Errorf("more than %d old files", logKept)
 	}
 
 	// A second run appends, and half a line does no harm.
@@ -83,6 +91,31 @@ func TestLogKeepsOrderAndRotates(t *testing.T) {
 }
 
 func atoi(s string) (n int) { fmt.Sscan(s, &n); return n }
+
+// A network that floods the log must not push everybody else's events out of it.
+func TestLogLimitsEachNetwork(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	l, err := OpenLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	for i := range 3000 { // one IPv6 /48, as many sessions as it likes
+		l.Add(Event{Time: start, IP: fmt.Sprintf("2001:db8:7:%x::1", i), SID: "flood"})
+	}
+	l.Add(Event{Time: start, IP: "198.51.100.7", SID: "other"})
+	l.Add(Event{Time: start.Add(time.Second), IP: "2001:db8:7::1", SID: "flood"})
+	if dropped, limited := l.Close(); dropped != 0 || limited != 3000-netBurst {
+		t.Errorf("dropped %d, limited %d", dropped, limited)
+	}
+	count := map[string]int{}
+	for _, e := range readAll(t, path) {
+		count[e.SID]++
+	}
+	if count["flood"] != netBurst+1 || count["other"] != 1 {
+		t.Errorf("logged %v", count)
+	}
+}
 
 func TestLogNeverBlocks(t *testing.T) {
 	l := &Log{queue: make(chan Event, 2)} // nobody writes
@@ -124,6 +157,45 @@ func TestAlertsFireOncePerStage(t *testing.T) {
 			t.Errorf("text %q, want %q", got[i].Text, want)
 		}
 	}
+}
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A flood of visitors must not flood the operator: a few alerts a minute go out, and
+// one message counts the rest. The sessions of one IPv6 /48 alert once.
+func TestAlertsAreLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		posted := make(chan message, 100)
+		a := NewAlerts("https://hooks.example.com/x")
+		a.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+			var m message
+			json.NewDecoder(r.Body).Decode(&m)
+			posted <- m
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+		})
+		for i := range 30 {
+			a.Add(Event{SID: fmt.Sprint(i), Stage: 2, IP: fmt.Sprintf("198.51.100.%d", i)})
+			a.Add(Event{SID: fmt.Sprint("v6-", i), Stage: 2, IP: fmt.Sprintf("2001:db8:7:%x::1", i)})
+		}
+		synctest.Wait()
+		if n := len(posted); n != alertsPerMinute {
+			t.Fatalf("%d alerts in the first minute", n)
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if n := len(posted); n != alertsPerMinute+1 {
+			t.Fatalf("%d messages after a minute", n)
+		}
+		for range alertsPerMinute {
+			<-posted
+		}
+		if m := <-posted; m.Event != nil || !strings.Contains(m.Text, " 21 more alerts") {
+			t.Errorf("then %+v", m)
+		}
+		a.Close(t.Context())
+	})
 }
 
 func TestSessions(t *testing.T) {

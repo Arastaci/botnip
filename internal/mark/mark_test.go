@@ -48,7 +48,7 @@ func TestEveryFormRoundTripsThroughScan(t *testing.T) {
 		{"base62", k.Code(m), m},
 		{"base62", "sk_live_51Xy" + k.Code(m), m},
 		{"base62", k.Code(m) + "0a1B2c", m},
-		{"aws-key-id", k.AWSKeyID(m.SID, 3), secret},
+		{"aws-key-id", k.AWSKeyID(m.SID), secret},
 		{"bcrypt", k.BcryptHash(m), m},
 		{"jwt", bearer, m},
 		{"jwt", bearer[:strings.LastIndexByte(bearer, '.')], m},
@@ -102,11 +102,11 @@ func TestConsecutivePageIDsAreDistinct(t *testing.T) {
 }
 
 // The account decode published for real key IDs must give one 12-digit account per
-// deployment, whichever visitor or slot the key was minted for.
+// deployment, whichever visitor the key was minted for.
 func TestAWSKeyIDCarriesTheDeploymentAccount(t *testing.T) {
 	k := newKeys(t)
-	for slot := range uint8(12) {
-		id := k.AWSKeyID(uint32(slot)*0x01020304, slot)
+	for sid := range uint32(12) {
+		id := k.AWSKeyID(sid * 0x01020304)
 		if !regexp.MustCompile(`^AKIA[A-Z2-7]{16}$`).MatchString(id) {
 			t.Fatalf("malformed key ID %q", id)
 		}
@@ -120,6 +120,21 @@ func TestAWSKeyIDCarriesTheDeploymentAccount(t *testing.T) {
 		}
 		if acct := (first48 & 0x7fffffffff80) >> 7; acct != k.acct || acct < 100_000_000_000 || acct > 999_999_999_999 {
 			t.Fatalf("account %d, want %d", acct, k.acct)
+		}
+	}
+}
+
+// The account is all that authenticates a key ID, and one key gives it away. Whoever
+// saw one must not pass a key off as another slot, such as the git deploy password,
+// which would prove a file.
+func TestForgedAWSKeyIDsDoNotOpen(t *testing.T) {
+	k := newKeys(t)
+	raw, _ := base32.StdEncoding.DecodeString(k.AWSKeyID(7)[4:])
+	for slot := range byte(128) {
+		raw[5] = raw[5]&0x80 | slot
+		hits := k.Scan([]byte("AKIA" + base32.StdEncoding.EncodeToString(raw)))
+		if opened := len(hits) == 1; opened != (slot == awsSlot) {
+			t.Errorf("slot %d: %+v", slot, hits)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package botnip
 
 import (
 	"bufio"
+	"compress/gzip"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -157,14 +158,15 @@ func TestRefusalBecomesBait(t *testing.T) {
 	e := newEngine(t, Options{OnEvent: func(ev Event) { events = append(events, ev) }})
 	base := serve(t, e.Wrap(refuse(404,
 		"X-Powered-By", "Express", "Set-Cookie", "sid=1", "X-Request-Id", "app-7", "Cache-Control", "public, max-age=600",
-		"CDN-Cache-Control", "max-age=600", "Content-Type", "application/json", "ETag", `"z"`, "Content-Encoding", "identity")))
+		"CDN-Cache-Control", "max-age=600", "Edge-Control", "max-age=600", "Content-Type", "application/json", "ETag", `"z"`,
+		"Content-Encoding", "identity")))
 	res := fetch(t, "GET", base+"/.env?x=1", "User-Agent", "probe/1")
 	if res.status != 200 || !strings.Contains(res.body, "DB_PASSWORD=") {
 		t.Fatalf("got %d %q", res.status, res.body)
 	}
 	for name, want := range map[string]string{
 		"X-Powered-By": "Express", "Set-Cookie": "sid=1", "Cache-Control": "no-store", "X-Robots-Tag": "",
-		"Content-Type": "text/plain; charset=utf-8", "Cdn-Cache-Control": "", "Content-Encoding": "", "Server": "",
+		"Content-Type": "text/plain; charset=utf-8", "Cdn-Cache-Control": "", "Edge-Control": "", "Content-Encoding": "", "Server": "",
 	} {
 		if got := res.header.Get(name); got != want {
 			t.Errorf("%s = %q, want %q", name, got, want)
@@ -395,6 +397,97 @@ func TestSinglePageAppFallback(t *testing.T) {
 	}
 	if probes != 1 {
 		t.Errorf("asked for %d random paths, want 1", probes)
+	}
+}
+
+// Real files at bait paths keep their compression and ranges. Only a single-page app,
+// whose page must be recognized, is asked for whole answers, in gzip at most.
+func TestRealFilesKeepEncodingAndRanges(t *testing.T) {
+	const robots = "User-agent: *\nDisallow: /cart\n"
+	for _, spa := range []bool{false, true} {
+		app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, ctype := robots, "text/plain"
+			if r.URL.Path != "/robots.txt" {
+				if !spa {
+					w.WriteHeader(404)
+					return
+				}
+				body, ctype = spaPage(r.URL.Path), "text/html"
+			}
+			w.Header().Set("Content-Type", ctype)
+			switch {
+			case r.Header.Get("Range") != "":
+				http.ServeContent(w, r, "", time.Time{}, strings.NewReader(body))
+			case strings.Contains(r.Header.Get("Accept-Encoding"), "gzip"):
+				w.Header().Set("Content-Encoding", "gzip")
+				z := gzip.NewWriter(w)
+				io.WriteString(z, body)
+				z.Close()
+			default:
+				io.WriteString(w, body)
+			}
+		})
+		e := newEngine(t, Options{})
+		base := serve(t, e.Wrap(app))
+		if res := fetch(t, "GET", base+"/robots.txt", "Accept-Encoding", "gzip, br"); res.status != 200 || res.header.Get("Content-Encoding") != "gzip" {
+			t.Errorf("single-page app %v: %d, %v", spa, res.status, res.header)
+		}
+		if part := fetch(t, "GET", base+"/robots.txt", "Range", "bytes=0-9"); part.status != map[bool]int{false: 206, true: 200}[spa] {
+			t.Errorf("single-page app %v: a range gets %d", spa, part.status)
+		}
+		if res := fetch(t, "GET", base+"/openapi.json", "Accept-Encoding", "gzip, br"); !res.isBait(e) {
+			t.Errorf("single-page app %v: no bait, %d %v", spa, res.status, res.header)
+		}
+	}
+}
+
+func TestAcceptsGzip(t *testing.T) {
+	for header, want := range map[string]bool{
+		"gzip, deflate, br": true, "br;q=1, GZIP;q=0.5": true, "gzip;q=0": false, "gzip; q=0.0, br": false,
+		"deflate, br": false, "": false, "x-gzip": false,
+	} {
+		if got := acceptsGzip([]string{header}); got != want {
+			t.Errorf("%q: %v", header, got)
+		}
+	}
+}
+
+// A single-page app may load /config.json if there is one. What its own scripts ask,
+// as the browser says, gets the application's answer.
+func TestOwnScriptsGetNoBait(t *testing.T) {
+	e := newEngine(t, Options{})
+	base := serve(t, e.Wrap(refuse(404)))
+	for _, c := range []struct {
+		site, mode string
+		bait       bool
+	}{
+		{"same-origin", "cors", false},
+		{"same-site", "no-cors", false},
+		{"same-origin", "navigate", true},
+		{"none", "navigate", true},
+		{"cross-site", "cors", true},
+		{"", "", true},
+	} {
+		if res := fetch(t, "GET", base+"/config.json", "Sec-Fetch-Site", c.site, "Sec-Fetch-Mode", c.mode); res.isBait(e) != c.bait {
+			t.Errorf("%s %s: bait %v", c.site, c.mode, res.isBait(e))
+		}
+	}
+}
+
+// A body that trickles in must not hold a connection for good.
+func TestSlowBodyTimesOut(t *testing.T) {
+	defer func(d time.Duration) { bodyTime = d }(bodyTime)
+	bodyTime = 50 * time.Millisecond
+	e := newEngine(t, Options{})
+	conn, err := net.Dial("tcp", strings.TrimPrefix(serve(t, e.Wrap(refuse(404))), "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST %s/exports HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n{", e.Mount())
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := http.ReadResponse(bufio.NewReader(conn), nil); err != nil {
+		t.Errorf("no answer: %v", err)
 	}
 }
 

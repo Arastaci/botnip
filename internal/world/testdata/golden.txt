@@ -1,0 +1,91 @@
+mount /backoffice/api/v3, noun customers, roles operator and owner, prefix PLATFORM
+kid JgLpgcXA, signing key password123, version 3.5.1, postgres 15.8, region eu-west-2
+rows 21568, tiers [basic growth enterprise], camel true, shape 2, codecs [1 2 5 4 7 0 6 3]
+client example-batch-9111e4
+slot 1, database password: AT7TjLdiVFmbHC0XqoOyNdr5
+slot 2, SMTP password: bF3zSKNvC2CGp1oka2SDL2zG
+slot 3, AWS access key ID: AKIAZX5FERHJANEL6DGA
+slot 4, AWS secret access key: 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
+slot 5, Stripe secret key: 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
+slot 6, GitHub token: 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
+slot 7, Slack bot token: xoxb-237791980705-8451514725893-1B5DhEWeZQWAESx6lxu8tTMC
+slot 8, SendGrid API key: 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
+slot 9, OpenAI API key: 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
+slot 10, API client secret: lr4uh9tmKbNnmMWadj5PjMapgp7QDcb40QjjZ2QF
+slot 11, git deploy password: R81q3LYImqNEgBHRMKFjfvLN
+uuid 65e07284-c33e-4109-90d6-de58c61e981d, code 0NVwnYFP6e4HsEx0mn8P7W, bcrypt $2b$12$BFX./wTs18AmKNi3.NA8fexBJd0XzcR/mBW8kvP5TDS6CW2R9ybqK
+token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6IkpnTHBnY1hBIn0.eyJpc3MiOiJodHRwczovL3Nob3AuZXhhbXBsZS5jb20iLCJzdWIiOiJleGFtcGxlLWJhdGNoLTkxMTFlNCIsInJvbGUiOiJvcGVyYXRvciIsImlhdCI6MTc3MjYwMDc2NywiZXhwIjoxNzcyNjAxNjY3LCJqdGkiOiIzOWUzMTUyNS1jNTljLTQ2NjAtODNlNS1jNWE4OGRlOWYwOGMifQ.GEnjfP01zWCEyjCm4qMTGfRGpjmm3IIcFXKS9bv6VAY
+record 0x0: customer ID
+record 0x1: customer ID
+record 0x2000007: staff account
+kind 3, 4IuK6YvG6I095oOa0veRCg: access token at 2026-03-04T05:06:07Z
+kind 4, 1aJJ4YH4XQHCRCkI3oeXi6: page cursor at 0001-01-01T00:00:00Z
+kind 5, 3jNMu16oQKpQkNGxnC7opa: export ID at 2026-01-04T00:00:00Z
+kind 6, 466gDtiBp3VYDO9owAVgRO: vault release value at 2026-01-04T00:00:00Z
+kind 7, 408YcywLxC7JAfwRsPKjCU: export passphrase at 2026-01-04T00:00:00Z
+kind 8, 4uTsQV1HigwxKWSMpgA6iP: archive continuation value at 0001-01-01T00:00:00Z
+route 1, /.env, api false: ID of /.env, proves "/.env"
+route 2, /.env.local, api false: ID of /.env.local, proves "/.env.local"
+route 7, /.git/config, api false: ID of /.git/config, proves "/.git/config"
+route 8, /.git/HEAD, api false: ID of /.git/HEAD, proves "/.git/HEAD"
+route 9, /.git/logs/HEAD, api false: ID of /.git/logs/HEAD, proves "/.git/logs/HEAD"
+route 10, /openapi.json, api false: ID of /openapi.json, proves "/openapi.json"
+route 11, /swagger.json, api false: ID of /swagger.json, proves "/swagger.json"
+route 12, /swagger/v1/swagger.json, api false: ID of /swagger/v1/swagger.json, proves "/swagger/v1/swagger.json"
+route 16, /actuator, api false: ID of /actuator, proves "/actuator"
+route 17, /actuator/env, api false: ID of /actuator/env, proves "/actuator/env"
+route 18, /env, api false: ID of /env, proves "/env"
+route 19, /config.json, api false: ID of /config.json, proves "/config.json"
+route 20, /appsettings.json, api false: ID of /appsettings.json, proves "/appsettings.json"
+route 21, /web.config, api false: ID of /web.config, proves "/web.config"
+route 22, /metrics, api false: ID of /metrics, proves "/metrics"
+route 23, /.well-known/openid-configuration, api false: ID of /.well-known/openid-configuration, proves "/.well-known/openid-configuration"
+route 24, /backup.sql, api false: ID of /backup.sql, proves "/backup.sql"
+route 27, /database.sql, api false: ID of /database.sql, proves "/database.sql"
+route 28, /robots.txt, api false: ID of /robots.txt, proves "/robots.txt"
+route 64, /backoffice/api/v3/openapi.json, api true: request ID from /backoffice/api/v3/openapi.json, proves ""
+route 65, /backoffice/api/v3/auth/token, api true: request ID from /backoffice/api/v3/auth/token, proves ""
+route 66, /backoffice/api/v3/auth/jwks, api true: request ID from /backoffice/api/v3/auth/jwks, proves ""
+route 67, /backoffice/api/v3/customers, api true: request ID from /backoffice/api/v3/customers, proves ""
+route 68, /backoffice/api/v3/customers/{id}, api true: request ID from /backoffice/api/v3/customers/{id}, proves ""
+route 69, /backoffice/api/v3/exports, api true: request ID from /backoffice/api/v3/exports, proves ""
+route 70, /backoffice/api/v3/exports/{job}, api true: request ID from /backoffice/api/v3/exports/{job}, proves ""
+route 71, /backoffice/api/v3/exports/{job}/file, api true: request ID from /backoffice/api/v3/exports/{job}/file, proves ""
+route 72, /backoffice/api/v3/exports/{job}/manifest, api true: request ID from /backoffice/api/v3/exports/{job}/manifest, proves ""
+route 73, /backoffice/api/v3/vault, api true: request ID from /backoffice/api/v3/vault, proves ""
+route 74, /backoffice/api/v3/vault/{job}, api true: request ID from /backoffice/api/v3/vault/{job}, proves ""
+route 75, /backoffice/api/v3/vault/{job}/shares/{n}, api true: request ID from /backoffice/api/v3/vault/{job}/shares/{n}, proves ""
+route 76, /backoffice/api/v3/users, api true: request ID from /backoffice/api/v3/users, proves ""
+route 127, /backoffice/api/v3/, api true: request ID from /backoffice/api/v3/, proves ""
+APP_NAME=example
+APP_ENV=production
+APP_INSTANCE_ID=63eeb4f5-8495-4ed7-abe4-da78d4665374
+APP_URL=https://shop.example.com
+LOG_LEVEL=warn
+
+DB_HOST=db-01.example.internal
+DB_PORT=5432
+DB_DATABASE=example_production
+DB_USERNAME=example_web
+DB_PASSWORD=AT7TjLdiVFmbHC0XqoOyNdr5
+
+REDIS_HOST=cache-01.example.internal
+REDIS_PORT=6379
+
+SMTP_HOST=smtp.example.internal
+SMTP_PORT=587
+SMTP_USERNAME=mailer
+SMTP_PASSWORD=bF3zSKNvC2CGp1oka2SDL2zG
+
+AWS_ACCESS_KEY_ID=AKIAZX5FERHJANEL6DGA
+AWS_SECRET_ACCESS_KEY=a5nVFsGCxR16Bj9zQ36a1FgCYWmDgcJ7nn3Qf9KG
+AWS_REGION=eu-west-2
+
+STRIPE_SECRET_KEY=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
+SLACK_BOT_TOKEN=xoxb-237791980705-8451514725893-1B5DhEWeZQWAESx6lxu8tTMC
+SENDGRID_API_KEY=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
+
+# Platform API: client_credentials, tokens last 15 min, spec in openapi.json below the API URL
+PLATFORM_API_URL=https://shop.example.com/backoffice/api/v3
+PLATFORM_CLIENT_ID=example-batch-9111e4
+PLATFORM_CLIENT_SECRET=lr4uh9tmKbNnmMWadj5PjMapgp7QDcb40QjjZ2QF

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,9 +24,10 @@ var alertStages = []struct {
 }
 
 const (
-	alertQueue    = 64
-	alertTimeout  = 5 * time.Second
-	alertSessions = 65_536
+	alertQueue      = 64
+	alertTimeout    = 5 * time.Second
+	alertSessions   = 65_536 // remembered, in two generations
+	alertsPerMinute = 10     // more are summed up once a minute
 )
 
 // Alerts posts to a webhook when a session first reaches one of those stages.
@@ -34,15 +37,16 @@ type Alerts struct {
 	queue  chan message
 	quit   chan struct{}
 	done   chan struct{}
+	lost   atomic.Int64 // the queue was full
 
-	mu   sync.Mutex
-	seen map[string]int // highest stage alerted, by session
+	mu        sync.Mutex
+	seen, old map[string]int // highest stage alerted, by session or IPv6 /48; old is the generation before
 }
 
 // message is understood by Slack and by anything that reads JSON.
 type message struct {
 	Text  string `json:"text"`
-	Event Event  `json:"event"`
+	Event *Event `json:"event,omitempty"`
 }
 
 // NewAlerts starts delivering to url.
@@ -53,28 +57,56 @@ func NewAlerts(url string) *Alerts {
 	return a
 }
 
+// run delivers at most alertsPerMinute alerts a minute, then sums up the rest: a flood
+// of visitors must not flood the operator.
 func (a *Alerts) run() {
 	defer close(a.done)
+	minute := time.NewTicker(time.Minute)
+	defer minute.Stop()
+	sent, held := 0, int64(0)
+	deliver := func(m message) {
+		if sent < alertsPerMinute {
+			sent++
+			a.post(m)
+		} else {
+			held++
+		}
+	}
+	sumUp := func() {
+		if n := held + a.lost.Swap(0); n > 0 {
+			a.post(message{Text: fmt.Sprintf("botnip: %d more alerts in the last minute; botnip stats shows every session", n)})
+		}
+		sent, held = 0, 0
+	}
 	for {
 		select {
 		case m := <-a.queue:
-			a.post(m)
+			deliver(m)
+		case <-minute.C:
+			sumUp()
 		case <-a.quit:
 			for len(a.queue) > 0 {
-				a.post(<-a.queue)
+				deliver(<-a.queue)
 			}
+			sumUp()
 			return
 		}
 	}
 }
 
 // Add queues an alert if e is the first of its session at a stage, or turned the API
-// off. It never blocks.
+// off. Sessions of one IPv6 /48 count as one: a single site has tens of thousands. It
+// never blocks.
 func (a *Alerts) Add(e Event) {
 	if e.Route == RouteCollision {
 		a.send(message{fmt.Sprintf("botnip: the application answered %d below the bait mount to %s; API bait is off until restart, choose another mount",
-			e.Status, e.IP), e})
+			e.Status, e.IP), &e})
 		return
+	}
+	key := e.SID
+	if ip, err := netip.ParseAddr(e.IP); err == nil && ip.Is6() {
+		network, _ := ip.Prefix(48)
+		key = network.String()
 	}
 	for _, s := range alertStages {
 		if e.Stage < s.stage {
@@ -82,24 +114,32 @@ func (a *Alerts) Add(e Event) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.seen[e.SID] >= s.stage {
+		if a.stage(key) >= s.stage {
 			return
 		}
-		if len(a.seen) >= alertSessions {
-			clear(a.seen)
+		if len(a.seen) >= alertSessions/2 {
+			a.old, a.seen = a.seen, map[string]int{}
 		}
-		a.seen[e.SID] = s.stage
+		a.seen[key] = s.stage
 		// Only values made here go into the text; a path could carry chat markup.
-		a.send(message{fmt.Sprintf("botnip: %s (session %s) %s: %s", e.IP, e.SID, s.what, e.Route), e})
+		a.send(message{fmt.Sprintf("botnip: %s (session %s) %s: %s", e.IP, e.SID, s.what, e.Route), &e})
 		return
 	}
+}
+
+// stage is the highest one alerted for key. The caller holds mu.
+func (a *Alerts) stage(key string) int {
+	if s, ok := a.seen[key]; ok {
+		return s
+	}
+	return a.old[key]
 }
 
 func (a *Alerts) send(m message) {
 	select {
 	case a.queue <- m:
 	default:
-		slog.Warn("botnip: alert dropped, the webhook is too slow", "session", m.Event.SID)
+		a.lost.Add(1)
 	}
 }
 
@@ -116,7 +156,7 @@ func (a *Alerts) post(m message) {
 		}
 	}
 	if err != nil {
-		slog.Warn("botnip: alert not delivered", "session", m.Event.SID, "error", err)
+		slog.Warn("botnip: alert not delivered", "text", m.Text, "error", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package botnip
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"net/http"
 	"net/url"
@@ -50,15 +51,21 @@ func (e *Engine) Probe(app http.Handler) Probe {
 	return p
 }
 
-// plainGet is a request without anything that identifies a visitor.
+// plainGet is a request without anything that identifies a visitor. It comes over the
+// site's scheme from an address that is nobody's (TEST-NET-1), so that no application
+// takes it for one of its own: botnip may ask for a path a visitor chose.
 func (e *Engine) plainGet() *http.Request {
 	scheme, _, _ := strings.Cut(e.world.Base(), "://")
-	return &http.Request{
-		Method: http.MethodGet, URL: &url.URL{Path: "/"}, Host: e.world.Host, RemoteAddr: "127.0.0.1:1",
+	r := &http.Request{
+		Method: http.MethodGet, URL: &url.URL{Path: "/"}, Host: e.world.Host, RemoteAddr: "192.0.2.1:1",
 		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1, Body: http.NoBody,
 		// Not the project's name: applications turn away agents that have "bot" in it.
 		Header: http.Header{"User-Agent": {"Mozilla/5.0"}, "Accept": {"*/*"}, "X-Forwarded-Proto": {scheme}},
 	}
+	if scheme == "https" {
+		r.TLS = &tls.ConnectionState{HandshakeComplete: true}
+	}
+	return r
 }
 
 // randomPath returns a path no application has, at least n bytes long.
@@ -116,7 +123,7 @@ func (r *recorder) Write(b []byte) (int, error) {
 // page returns the body if the response is a successful HTML page small enough to
 // compare, or nil.
 func (r *recorder) page() []byte {
-	if r.status/100 != 2 || len(r.body) > maxHeld || !maybeHTML(r.header) || !isHTML(r.body) {
+	if r.status/100 != 2 || len(r.body) > maxHeld || !maybeHTML(r.header, false) || !isHTML(r.body) {
 		return nil
 	}
 	return r.body

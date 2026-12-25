@@ -123,8 +123,12 @@ func run(args []string) (int, error) {
 		alerts.Close(deadline)
 	}
 	if log != nil {
-		if dropped := log.Close(); dropped > 0 {
+		dropped, limited := log.Close()
+		if dropped > 0 {
 			fmt.Fprintf(os.Stderr, "botnip: %d events were dropped because the log could not keep up\n", dropped)
+		}
+		if limited > 0 {
+			fmt.Fprintf(os.Stderr, "botnip: %d events were left out of the log because their networks flooded it\n", limited)
 		}
 	}
 	return code, err

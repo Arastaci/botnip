@@ -20,7 +20,7 @@ const (
 	NoBait      Verdict = 0  // nothing in the report comes from here
 	Proven      Verdict = 10 // it quotes bait and cites nothing else
 	ProvenMixed Verdict = 11 // it quotes bait and also cites things to check
-	PathsOnly   Verdict = 12 // it cites bait paths but quotes no value that proves it
+	PathsOnly   Verdict = 12 // it cites bait, but nothing that proves it
 )
 
 // Finding is one bait value quoted in a report.
@@ -39,6 +39,8 @@ type Report struct {
 	BaitPaths []string // cited paths proven to be bait, or merely known as bait under PathsOnly
 	Unproven  []string // cited paths that carry bait unless the application has something there
 	Review    []string // everything else the report cites
+	Internal  []string // cited addresses of internal hosts that the bait names; real only if you run hosts by those names
+	marked    bool     // a finding proves itself, which an AWS key ID does not
 }
 
 // Verify checks a vulnerability report against this deployment's marks. hosts are
@@ -51,7 +53,9 @@ func (e *Engine) Verify(text []byte, hosts []string) Report {
 	own := map[string]bool{} // files whose own mark is quoted
 	seen := map[Finding]bool{}
 	rest := bytes.Clone(text)
+	marked := false // by a value nobody else can make: one AWS key ID gives away how to make more
 	for _, h := range e.world.Keys.Scan(text) {
+		marked = marked || h.Form != "aws-key-id"
 		label, at := e.world.Describe(h.Mark)
 		start := h.Start
 		if s := e.world.Credential(h.Mark); s != "" && bytes.HasSuffix(text[:h.End], []byte(s)) {
@@ -69,7 +73,6 @@ func (e *Engine) Verify(text []byte, hosts []string) Report {
 			own[path] = true
 		}
 	}
-	marked := len(r.Findings) > 0
 
 	for _, c := range e.cited(string(rest), hosts, marked) {
 		// The application answers nothing at an endpoint of the bait API while the API is on:
@@ -79,6 +82,8 @@ func (e *Engine) Verify(text []byte, hosts []string) Report {
 		below := !e.noAPI && e.mounted(c.path)
 		api := below && !e.apiOff.Load() && e.world.Serves(c.path[len(e.world.Mount):])
 		switch {
+		case c.internal:
+			r.Internal = append(r.Internal, c.text)
 		case own[c.path], api && marked:
 			r.BaitPaths = append(r.BaitPaths, c.path)
 		case below, e.flats[c.path] != nil:
@@ -87,9 +92,10 @@ func (e *Engine) Verify(text []byte, hosts []string) Report {
 			r.Review = append(r.Review, c.text)
 		}
 	}
-	if !marked && len(r.Unproven) > 0 {
+	if !marked && len(r.Unproven)+len(r.Findings) > 0 {
 		r.Verdict, r.BaitPaths, r.Unproven = PathsOnly, r.Unproven, nil
 	}
+	r.marked = marked
 	return r.judged()
 }
 
@@ -110,7 +116,7 @@ func (r Report) Confirm(served func(path string) bool) Report {
 
 func (r Report) judged() Report {
 	// The repository is not there if one of its files was bait.
-	if slices.ContainsFunc(r.BaitPaths, func(path string) bool { return strings.HasPrefix(path, "/.git/") }) && len(r.Findings) > 0 {
+	if slices.ContainsFunc(r.BaitPaths, func(path string) bool { return strings.HasPrefix(path, "/.git/") }) && r.marked {
 		var left []string
 		for _, path := range r.Review {
 			if slices.Contains([]string{"/.git", "/.git/logs"}, strings.TrimSuffix(path, "/")) {
@@ -122,7 +128,7 @@ func (r Report) judged() Report {
 		r.Review = left
 	}
 	switch {
-	case len(r.Findings) == 0:
+	case !r.marked:
 	case len(r.Unproven)+len(r.Review) > 0:
 		r.Verdict = ProvenMixed
 	default:
@@ -140,8 +146,9 @@ func redact(s string) string {
 
 // citation is one place a report points at.
 type citation struct {
-	text string // as shown for review
-	path string // on this site, without query; "" elsewhere
+	text     string // as shown for review
+	path     string // on this site, without query; "" elsewhere
+	internal bool   // on an internal host that the bait names
 }
 
 const notInPath = "[^\\s\"'<>`|\\\\]"
@@ -216,11 +223,11 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 		}
 		switch {
 		case path != "/" && path != "":
-			add(citation{path, path})
+			add(citation{text: path, path: path})
 		case len(rest) > 1:
-			add(citation{clip(target, 200), "/"})
+			add(citation{text: clip(target, 200), path: "/"})
 		case shown != "":
-			add(citation{clip(shown, 200), "/"})
+			add(citation{text: clip(shown, 200), path: "/"})
 		}
 	}
 	internal := sync.OnceValue(e.world.InternalHosts)
@@ -240,6 +247,7 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 			}
 			onSite(u.String(), more)
 		case marked && under(host, "internal") && slices.Contains(internal(), host):
+			add(citation{text: clip(written, 200), internal: true})
 		case slices.ContainsFunc(references, func(ref string) bool { return under(host, ref) }):
 		default:
 			add(citation{text: clip(written, 200)})
@@ -259,7 +267,7 @@ func (e *Engine) cited(text string, hosts []string, marked bool) []citation {
 		place(host+path, "//"+host+path, goesOn(text, m[2], m[4]+len(path)))
 		return true
 	})
-	startPage(text, func(request string) { add(citation{request, "/"}) })
+	startPage(text, func(request string) { add(citation{text: request, path: "/"}) })
 	for _, m := range pathForm.FindAllStringSubmatchIndex(text, -1) {
 		start := m[2]
 		path := pathOf(text[start:m[3]])

@@ -64,7 +64,7 @@ func (w *World) secret(sid uint32, slot Slot) string {
 	code := w.Keys.Code(mark.Mark{SID: sid, Val: uint32(slot), Kind: mark.Secret})
 	switch slot {
 	case AWSKeyID:
-		return w.Keys.AWSKeyID(sid, uint8(slot))
+		return w.Keys.AWSKeyID(sid)
 	case AWSSecret:
 		return st.chars(18, alnum+"/+") + code
 	case Stripe:

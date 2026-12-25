@@ -77,6 +77,9 @@ const (
 	maxSleeps = 64       // concurrent pg_sleep calls that really wait
 )
 
+// bodyTime is how long the body of a request below the mount may take to arrive.
+var bodyTime = 30 * time.Second
+
 // New validates the options and derives the deployment from its secret.
 func New(o Options) (*Engine, error) {
 	w, err := world.New(o.Secret, o.Mount, o.PublicURL)
@@ -169,7 +172,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case !file && !h.belowMount(r.URL.Path):
 		h.passThrough(w, r)
-	case h.bypassed(r):
+	case h.bypassed(r), ownScript(r):
 		h.next.ServeHTTP(w, r)
 	case file:
 		h.serveFile(w, r, flat)
@@ -203,8 +206,11 @@ func (h *handler) passThrough(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) serveFile(w http.ResponseWriter, r *http.Request, flat *world.Flat) {
 	t := &takeover{real: w, h: h, r: r, flat: flat}
-	if t.maybeFallback() {
-		t.r = without(r, comparable)
+	// A single-page app answers with its own page where it has no file, and that page is
+	// only recognized whole, plain or in gzip. Other applications get the request as it
+	// is: a real file keeps its compression and ranges.
+	if t.maybeFallback() && h.spa.pages(h.next, r) {
+		t.r = asPage(r)
 	}
 	h.next.ServeHTTP(t, t.r)
 	if !t.refused() {
@@ -257,7 +263,7 @@ func (c *counted) Write(b []byte) (int, error) {
 }
 
 func (h *handler) serveAPI(w http.ResponseWriter, r *http.Request) {
-	r, body, tooLarge := peekBody(r)
+	r, body, tooLarge := peekBody(w, r)
 	t := &takeover{real: w, h: h, r: without(r, comparable, conditional)}
 	// An application that checks credentials before it routes would refuse ours on any path.
 	if h.world.Issued(r.Header.Get("Authorization")) {
@@ -352,10 +358,14 @@ func (e *Engine) sleep(ctx context.Context, d time.Duration) time.Duration {
 
 // peekBody reads up to maxBody bytes of the request body and returns a request that
 // still has all of it. tooLarge means there is more.
-func peekBody(r *http.Request) (_ *http.Request, body []byte, tooLarge bool) {
+func peekBody(w http.ResponseWriter, r *http.Request) (_ *http.Request, body []byte, tooLarge bool) {
 	if r.Body == nil || r.Body == http.NoBody || r.ContentLength > maxBody {
 		return r, nil, r.ContentLength > maxBody
 	}
+	// Nobody uploads anything below the mount, so nobody needs long; a body that trickles
+	// in would hold the connection for good. The server sets its own limits again for the
+	// next request, so this one is not undone.
+	http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyTime))
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	rest := io.Reader(r.Body)
 	if err != nil {
@@ -401,6 +411,17 @@ func (e *Engine) bypassed(r *http.Request) bool {
 		return true
 	}
 	return len(e.bypass) > 0 && within(e.bypass, e.clientIP(r))
+}
+
+// ownScript reports whether the browser says that r comes from a script of the site's
+// own pages, as when a single-page app loads /config.json if there is one. Bait would
+// break that app for real users; people who probe a site do not send this.
+func ownScript(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "same-site":
+		return r.Header.Get("Sec-Fetch-Mode") != "navigate"
+	}
+	return false
 }
 
 func within(list []netip.Prefix, ip netip.Addr) bool {
@@ -450,6 +471,36 @@ var (
 	// Without these it answers at all, instead of "not modified".
 	conditional = []string{"If-Match", "If-Modified-Since", "If-None-Match", "If-Range", "If-Unmodified-Since"}
 )
+
+// asPage returns r asking for a whole answer, in gzip at most, which can be compared
+// with the page of a single-page app. The caller's request is left alone.
+func asPage(r *http.Request) *http.Request {
+	c := without(r, comparable)
+	if acceptsGzip(r.Header["Accept-Encoding"]) {
+		c.Header.Set("Accept-Encoding", "gzip") // without has made a copy: the header was there
+	}
+	return c
+}
+
+// acceptsGzip reports whether Accept-Encoding headers allow gzip.
+func acceptsGzip(values []string) bool {
+	for _, v := range values {
+		for part := range strings.SplitSeq(v, ",") {
+			coding, params, _ := strings.Cut(part, ";")
+			if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+				continue
+			}
+			for p := range strings.SplitSeq(params, ";") {
+				if name, q, ok := strings.Cut(strings.TrimSpace(p), "="); ok && strings.EqualFold(name, "q") {
+					weight, err := strconv.ParseFloat(strings.TrimSpace(q), 64)
+					return err == nil && weight > 0
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
 
 // without returns r less the given headers. The caller's request is left alone.
 func without(r *http.Request, lists ...[]string) *http.Request {

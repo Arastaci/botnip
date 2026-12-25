@@ -20,7 +20,7 @@ var verdicts = map[botnip.Verdict]string{
 		"         Check that it makes no other claim in words alone.",
 	botnip.ProvenMixed: "proven, with more to check: this report is built on bait but also cites\n" +
 		"         the places listed below",
-	botnip.PathsOnly: "unproven: this report names bait paths but quotes no value from them\n" +
+	botnip.PathsOnly: "unproven: this report names bait but quotes no value that proves it\n" +
 		"         Ask the reporter for one unredacted value or a request_id.",
 }
 
@@ -133,6 +133,7 @@ func printReport(out io.Writer, r botnip.Report, lookup bool, sessions *ledger.S
 	section("bait paths", r.BaitPaths)
 	section("bait, unless your application has something there", r.Unproven)
 	section("to review", r.Review)
+	section("internal hosts from the bait, unless you run hosts by these names", r.Internal)
 	if !lookup || len(sids) == 0 {
 		return
 	}

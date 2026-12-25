@@ -223,6 +223,21 @@ func TestNginxCannotExposeAnything(t *testing.T) {
 	}
 }
 
+// botnip's own checks must not look as if they came from the application's host, which
+// many applications trust with more.
+func TestChecksComeFromNobody(t *testing.T) {
+	var from []string
+	app := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		from = append(from, r.Header.Get("X-Forwarded-For")+" "+r.Header.Get("X-Real-Ip")+" "+r.Header.Get("X-Forwarded-Proto"))
+		w.WriteHeader(404)
+	}))
+	e := newEngine(t, botnip.Options{})
+	e.Probe(newProxy(e, app))
+	if len(from) == 0 || slices.ContainsFunc(from, func(s string) bool { return s != "192.0.2.1 192.0.2.1 https" }) {
+		t.Errorf("%q", from)
+	}
+}
+
 // Many applications answer only for their own name, or redirect plain HTTP.
 func TestNginxAsksUnderThePublicName(t *testing.T) {
 	app := start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
